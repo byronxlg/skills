@@ -266,5 +266,158 @@ class Images(unittest.TestCase):
         self.assertEqual(desk.image_size(jpg), (400, 300))
 
 
+
+
+class FakeApp:
+    """Stands in for agent-desktop: a tiny app with a field, two buttons and a status line."""
+
+    def __init__(self):
+        self.field, self.status, self.calls = "", "Idle", []
+
+    def tree(self):
+        return {"role": "window", "name": "Fake", "children": [
+            {"role": "textfield", "ref_id": "@f:e1", "name": "Search", "value": self.field},
+            {"role": "button", "ref_id": "@f:e2", "name": "Search"},
+            {"role": "button", "ref_id": "@f:e3", "name": "Send"},
+            {"role": "button", "ref_id": "@f:e4", "name": "Dead"},
+            {"role": "statictext", "name": self.status},
+        ]}
+
+    def ad(self, *args, headed=False, stdin=None, timeout=60):
+        self.calls.append(args[0] + (" (real input)" if headed else ""))
+        if args[0] == "snapshot":
+            return {"ok": True, "data": {"tree": self.tree(), "window": {"title": "Fake"}}}
+        if args[0] == "type":
+            self.field = stdin
+        elif args[0] == "click":
+            self.status = {"@f:e2": f"Results for {self.field}", "@f:e3": "Sent"}.get(args[1], self.status)
+        return {"ok": True, "data": {}}
+
+
+class EndToEnd(unittest.TestCase):
+    """The real command paths (gate, act, look, log) against the fake app. No screen needed."""
+
+    def setUp(self):
+        import contextlib
+        import io
+        self.app = FakeApp()
+        self.saved = {k: getattr(desk, k) for k in ("ad", "front_app", "haiku", "HOME", "STATE", "LOG", "STOP")}
+        home = Path(tempfile.mkdtemp(prefix="desk-e2e-"))
+        desk.HOME, desk.STATE, desk.LOG, desk.STOP = home, home / "state.json", home / "log.jsonl", home / "STOP"
+        desk.ad = self.app.ad
+        desk.front_app = lambda: "Fake"
+        desk.haiku = lambda system, text, image=None, timeout=60: ('{"confirm": false, "reason": "harmless"}', 5)
+        self.io, self.ctx = io, contextlib
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(desk, k, v)
+
+    def run_cmd(self, *argv):
+        out = self.io.StringIO()
+        a = desk.build_parser().parse_args(list(argv))
+        with self.ctx.redirect_stdout(out), self.ctx.redirect_stderr(out):
+            try:
+                code = a.fn(a)
+            except SystemExit as e:
+                code = e.code
+            except desk.Fail as e:
+                print(f"desk: {e}")
+                code = e.code
+        return code, out.getvalue()
+
+    def test_see_type_click_reports_what_changed(self):
+        code, out = self.run_cmd("see", "--app", "Fake", "--no-shot")
+        self.assertEqual(code, 0)
+        self.assertIn('@f:e1 textfield "Search"', out)
+        code, out = self.run_cmd("type", "@f:e1", "otters")
+        self.assertEqual(code, 0, out)
+        self.assertIn('value="otters"', out)
+        code, out = self.run_cmd("click", "@f:e2", "--why", "search")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Results for otters", out.split("new text on screen:")[1])
+
+    def test_a_risky_click_needs_a_token_and_the_token_works_once(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        code, out = self.run_cmd("click", "@f:e3")
+        self.assertEqual(code, 3)
+        self.assertEqual(self.app.status, "Idle")
+        token = out.split("--confirm ")[1].split()[0]
+        code, out = self.run_cmd("click", "@f:e4", "--confirm", token)
+        self.assertEqual(code, 2)                      # a token is for one action only
+        code, out = self.run_cmd("click", "@f:e3", "--confirm", token)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.app.status, "Sent")
+        code, out = self.run_cmd("click", "@f:e3", "--confirm", token)
+        self.assertEqual(code, 2)                      # and only once
+
+    def test_a_driver_can_never_confirm(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        os.environ["DESK_DRIVER"] = "1"
+        try:
+            code, out = self.run_cmd("click", "@f:e3", "--confirm", "deadbeef")
+        finally:
+            del os.environ["DESK_DRIVER"]
+        self.assertEqual(code, 3)
+        self.assertEqual(self.app.status, "Idle")
+
+    def test_a_batch_runs_in_order_with_one_look(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        self.app.calls.clear()
+        code, out = self.run_cmd("do", 'type "@f:e1" "voles"', 'click "@f:e2"', "--why", "search for voles")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok 2 steps", out)
+        self.assertEqual(self.app.status, "Results for voles")
+        self.assertEqual(self.app.calls.count("snapshot"), 1)   # one read: the look afterwards
+
+    def test_a_risky_step_holds_the_whole_batch(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        code, out = self.run_cmd("do", 'type "@f:e1" "hi"', 'click "@f:e3"')
+        self.assertEqual(code, 2)
+        self.assertIn("BATCH HELD", out)
+        self.assertEqual((self.app.field, self.app.status), ("", "Idle"))
+
+    def test_a_dead_click_is_refused_the_third_time(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        for _ in range(2):
+            code, out = self.run_cmd("click", "@f:e4", "--why", "try it")
+            self.assertEqual(code, 0)
+            self.assertIn("no visible change", out)
+        code, out = self.run_cmd("click", "@f:e4", "--why", "try it")
+        self.assertEqual(code, 1)
+        self.assertIn("tried twice", out)
+
+    def test_stop_refuses_everything_until_resume(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        self.run_cmd("stop", "testing")
+        code, out = self.run_cmd("type", "@f:e1", "x")
+        self.assertEqual(code, 3)
+        self.assertEqual(self.app.field, "")
+        self.run_cmd("resume")
+        code, out = self.run_cmd("type", "@f:e1", "x")
+        self.assertEqual(code, 0, out)
+
+    def test_nothing_happens_behind_a_security_prompt(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        desk.front_app = lambda: "SecurityAgent"
+        code, out = self.run_cmd("type", "@f:e1", "x")
+        self.assertEqual(code, 3)
+        self.assertEqual(self.app.field, "")
+
+    def test_dry_run_sends_nothing(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        code, out = self.run_cmd("click", "@f:e2", "--dry")
+        self.assertEqual(code, 0)
+        self.assertIn("DRY RUN", out)
+        self.assertNotIn("click", self.app.calls)
+
+    def test_the_log_never_holds_dialog_text_and_timing_adds_up(self):
+        self.run_cmd("see", "--app", "Fake", "--no-shot")
+        self.run_cmd("click", "@f:e2", "--why", "search")
+        code, out = self.run_cmd("log", "--timing", "-n", "5")
+        self.assertIn("click", out)
+        self.assertNotIn("ctx", desk.LOG.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
