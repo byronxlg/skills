@@ -111,6 +111,7 @@ Return: the gate can judge a named button better than a key press.
 | `ask "QUESTION" [--app NAME]` | Haiku answers a question about the screen. Cheap way to look without reading the image yourself. |
 | `note APP ["TEXT"] [--clear]` | Read, add or clear short notes kept for one app. |
 | `log [-n 10] [--timing]` | Recent actions with gate verdicts; `--timing` shows where the time went (safety check, action, look). |
+| `watch [--html]` | Follow a driver or benchmark live: in the terminal, or with `--html` as a page in the browser (this Mac only) with the steps, the latest screenshot and a Stop button. Offer it to the user when a run will take more than a minute. |
 | `stop [REASON]` / `resume` | `stop` refuses every action and ends a running driver until `resume`. Tell the user about it: it is their off switch from any terminal. |
 
 Flags on every action: `--why "one line"` (tell the safety check what the step
@@ -121,8 +122,11 @@ send nothing), `--background` (never take focus or the pointer), `--headed`
 ## The safety gate
 
 Every action passes a gate before anything is sent. Fixed rules settle the
-clear cases without a model call; Haiku judges the rest from the element, the
-window and, for key presses and pixel clicks, a screenshot.
+clear cases without a model call. The rest go to a decision model with the
+element, the window and, for key presses and pixel clicks, a screenshot: Jev
+(TypeSafe) when a key is set up, which answers in about a third of a second,
+and Haiku otherwise, or whenever Jev is unsure or fails. The output names who
+decided (`rule`, `jev`, `haiku`).
 
 The fixed rules always ask for:
 
@@ -237,8 +241,9 @@ notes cannot change the safety rules. Eight lines per app; the oldest drops off.
 - Any click or key press that the fixed rules do not settle costs a Haiku
   call, 2 to 5 seconds. An allowed control is remembered for ten minutes in
   the same window.
-- `check` and `ask` are Haiku reading a downscaled screenshot. Treat a "met"
-  on small or dense text as likely, not proven; the element list is firmer.
+- `check` and `ask` read a downscaled screenshot. Treat a "met" on small or
+  dense text as likely, not proven; the element list is firmer. When Jev
+  answers a `check` it gives a probability and no evidence.
 - No drag or hover. Pixel clicks stay inside the display or window that was
   captured.
 - A `run` driver is Haiku: quick and cheap, weaker at fine visual detail and
@@ -274,7 +279,21 @@ before any confirmed risky action:
 }
 ```
 
-Environment: `DESK_MODEL` (default `haiku`), `DESK_DRIVER_MODEL`,
+**Faster decisions with Jev (optional).** With a TypeSafe key, the gate and
+`check` ask Jev first. Give the key as `TYPESAFE_API_KEY` in the environment,
+or name a command that prints it in `~/.desk/config.json`, so the key itself
+is never stored:
+
+```json
+{ "jev_key_cmd": "doppler secrets get TYPESAFE_API_KEY --project global --config home --plain" }
+```
+
+This sends the pending action (app, window, control name, typed text) and,
+for key presses, pixel clicks and checks, a screenshot to TypeSafe. Without a
+key, or with `DESK_DECIDER=haiku`, everything stays with Haiku. `desk doctor`
+says which is in use.
+
+Environment: `DESK_MODEL` (default `haiku`), `DESK_DRIVER_MODEL`, `DESK_DECIDER`,
 `DESK_DRIVER_EFFORT`, `DESK_DRY=1`, `DESK_BACKGROUND=1`, `DESK_HOME` (default
 `~/.desk`).
 

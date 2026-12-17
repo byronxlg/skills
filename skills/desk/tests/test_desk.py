@@ -419,5 +419,103 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("ctx", desk.LOG.read_text())
 
 
+class Jev(unittest.TestCase):
+    """Jev decides alone only when it is sure; otherwise, or on any failure, Haiku is asked."""
+
+    def setUp(self):
+        self.saved = {k: getattr(desk, k) for k in ("jev", "haiku", "save_state")}
+        self.haiku_calls = 0
+        desk.save_state = lambda state: None
+
+        def haiku(system, text, image=None, timeout=60):
+            self.haiku_calls += 1
+            return '{"confirm": true, "items": [1], "reason": "haiku says ask"}', 9
+        desk.haiku = haiku
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(desk, k, v)
+
+    def answer(self, *probs):
+        it = iter(probs)
+        desk.jev = lambda questions, text, image=None: ({name: next(it) for name in questions}, 200)
+
+    def gate(self, name="Preview"):
+        return desk.gate("click", ns(why=""), {"app": "Safari", "window": "Page", "name": name, "role": "button"}, {})
+
+    def test_sure_safe_and_sure_risky_skip_haiku(self):
+        self.answer(0.05)
+        v = self.gate()
+        self.assertEqual((v["confirm"], v["by"]), (False, "jev"))
+        self.answer(0.95)
+        v = self.gate("Archive")
+        self.assertEqual((v["confirm"], v["by"]), (True, "jev"))
+        self.assertEqual(self.haiku_calls, 0)
+
+    def test_unsure_goes_to_haiku(self):
+        self.answer(0.5)
+        v = self.gate()
+        self.assertEqual((v["confirm"], v["by"]), (True, desk.MODEL))
+        self.assertEqual(self.haiku_calls, 1)
+
+    def test_a_failure_goes_to_haiku(self):
+        def broken(questions, text, image=None):
+            raise desk.Fail("Jev did not answer")
+        desk.jev = broken
+        self.assertEqual(self.gate()["by"], desk.MODEL)
+        self.assertEqual(self.haiku_calls, 1)
+
+    def test_the_fixed_rules_still_come_first(self):
+        self.answer(0.01)  # even if Jev would wave it through
+        v = self.gate("Delete")
+        self.assertEqual((v["confirm"], v["by"]), (True, "rule"))
+
+    def steps(self, *names):
+        return [{"kind": "click", "a": ns(), "target": {"app": "Safari", "window": "Page", "name": n, "role": "button"}} for n in names]
+
+    def test_batch_all_sure_safe(self):
+        self.answer(0.05, 0.1)
+        held, v = desk.gate_steps(self.steps("Preview", "Next"), ns(why=""), {})
+        self.assertEqual((held, v["confirm"], v["by"]), ([], False, "jev"))
+
+    def test_batch_names_the_risky_step(self):
+        self.answer(0.05, 0.9)
+        held, v = desk.gate_steps(self.steps("Preview", "Archive"), ns(why=""), {})
+        self.assertEqual([i for i, _ in held], [1])
+        self.assertEqual(self.haiku_calls, 0)
+
+    def test_batch_with_an_unsure_step_goes_to_haiku(self):
+        self.answer(0.05, 0.5)
+        held, v = desk.gate_steps(self.steps("Preview", "Archive"), ns(why=""), {})
+        self.assertEqual(self.haiku_calls, 1)
+        self.assertTrue(v["confirm"])
+
+    def test_malformed_replies_are_never_guessed_from(self):
+        import io
+        import json as j
+        desk.jev = self.saved["jev"]
+        os.environ["TYPESAFE_API_KEY"] = "test-key"
+        real = desk.urllib.request.urlopen
+        try:
+            for bad in ({"answers": {"confirm": {"noul": "0.1"}}}, {"answers": {"confirm": {"noul": 7}}}, {"answers": {}}, {"oops": 1},
+                        {"answers": {"confirm": {"noul": True}}}):
+                desk.urllib.request.urlopen = lambda req, timeout=0, b=bad: io.BytesIO(j.dumps(b).encode())
+                with self.assertRaises(desk.Fail):
+                    desk.jev({"confirm": "q"}, "text")
+            desk.urllib.request.urlopen = lambda req, timeout=0: io.BytesIO(j.dumps({"answers": {"confirm": {"type": "noul", "noul": 0.25}}}).encode())
+            self.assertEqual(desk.jev({"confirm": "q"}, "text")[0], {"confirm": 0.25})
+        finally:
+            desk.urllib.request.urlopen = real
+            del os.environ["TYPESAFE_API_KEY"]
+
+    def test_haiku_only_when_asked(self):
+        os.environ["TYPESAFE_API_KEY"] = "test-key"
+        os.environ["DESK_DECIDER"] = "haiku"
+        try:
+            self.assertEqual(desk.jev_key(), "")
+        finally:
+            del os.environ["TYPESAFE_API_KEY"], os.environ["DESK_DECIDER"]
+
+
 if __name__ == "__main__":
     unittest.main()

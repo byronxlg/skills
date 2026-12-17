@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>desk: live</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root {
+  --ground: #171719; --surface: #131217; --raised: #212023; --border: #222224; --rule: #1b1a1f;
+  --control: #3a3a3e; --text: #ffffff; --muted: #8a8c92; --accent: #4a8ad6;
+  --positive: #5fc39c; --negative: #e5566f; --warning: #d9a441;
+  --gap: 24px; --pad: 32px; --row: 28px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--ground); color: var(--text);
+  font: 400 13px/1.45 "Public Sans", Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
+  display: flex; flex-direction: column;
+}
+code, .cmd { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+
+/* top bar: the product, the scope, the one control */
+.bar { display: flex; align-items: center; gap: 12px; padding: 12px var(--pad); border-bottom: 1px solid var(--border); }
+.mark { width: 22px; height: 22px; flex: none; }
+.name { font-weight: 600; font-size: 15px; }
+.scope { color: var(--muted); }
+.bar .space { flex: 1; }
+.link { color: var(--muted); }
+.link.bad { color: var(--warning); }
+.stop {
+  height: 34px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--control);
+  background: var(--raised); cursor: pointer; font-weight: 600;
+}
+.stop:hover { background: var(--control); }
+.stop:active { transform: translateY(1px); }
+.stop[data-stopped="true"] { border-color: var(--warning); color: var(--warning); }
+
+/* the answer to the screen's question */
+.head { padding: 24px var(--pad) 0; }
+h1 { margin: 0; font-size: 26px; font-weight: 600; line-height: 1.2; letter-spacing: -0.01em; }
+h1 .state-fail, h1 .state-held { color: var(--negative); }
+h1 .state-held { color: var(--warning); }
+.finding { margin: 6px 0 0; font-size: 15px; color: var(--muted); max-width: 110ch; overflow-wrap: anywhere; }
+.finding b { color: var(--text); font-weight: 500; }
+.figures { display: flex; flex-wrap: wrap; gap: 8px 40px; margin: 20px 0 0; padding: 0; list-style: none; }
+.figures li { min-width: 96px; }
+.figures .v { font-size: 20px; font-weight: 500; display: block; }
+.figures .k { color: var(--muted); font-size: 12px; }
+.figures .v small { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 6px; }
+
+/* the work: steps on the left, what desk saw on the right */
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: var(--gap); padding: var(--gap) var(--pad) var(--pad); }
+section, .side, .head, main > * { min-width: 0; }
+section { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; min-height: 0; display: flex; flex-direction: column; }
+h2 { margin: 0; padding: 14px 16px 10px; font-size: 16px; font-weight: 600; display: flex; align-items: baseline; gap: 10px; }
+h2 span { font-size: 12px; font-weight: 400; color: var(--muted); }
+h2 .follow { margin-left: auto; background: none; border: 0; padding: 0 0 2px; cursor: pointer; color: var(--muted); border-bottom: 1px solid transparent; font-size: 12px; }
+h2 .follow[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
+
+.steps { overflow: auto; flex: 1; padding: 0 0 8px; scroll-behavior: smooth; }
+.row { display: grid; grid-template-columns: 64px 52px minmax(0, 1fr) auto; gap: 0 10px; align-items: baseline; min-height: var(--row); padding: 4px 16px; border-top: 1px solid var(--rule); }
+.row .t { color: var(--muted); }
+.row .s { font-weight: 600; }
+.row .what { overflow-wrap: anywhere; }
+.row .time { color: var(--muted); text-align: right; white-space: nowrap; }
+.row .time b { color: var(--text); font-weight: 500; }
+.row.ok .s, .row.met .s { color: var(--positive); }
+.row.fail .s, .row.notmet .s, .row.refused .s { color: var(--negative); }
+.row.held .s { color: var(--warning); }
+.row.fail .what, .row.held .what { color: var(--text); }
+.row.step .what, .row.sub .what, .row.refused .what { color: var(--muted); }
+.row.sub { min-height: 22px; padding-top: 0; padding-bottom: 2px; border-top: 0; }
+.row.task { margin-top: 10px; border-top: 1px solid var(--border); background: var(--raised); align-items: center; min-height: 36px; }
+.row.task .what { font-weight: 600; font-size: 14px; }
+.row.task .s { color: var(--accent); font-weight: 500; }
+.row.task.passed .s { color: var(--positive); }
+.row.task.failed .s { color: var(--negative); }
+.row.result .what { font-weight: 500; }
+.row.new { animation: arrive .5s ease-out; }
+@keyframes arrive { from { background: #1d2533; } to { background: transparent; } }
+.empty { padding: 28px 16px; color: var(--muted); }
+.empty code { color: var(--text); }
+
+.side { display: grid; grid-template-rows: minmax(0, 1.5fr) minmax(0, 1fr); gap: var(--gap); min-height: 0; }
+.shot { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 0 16px 16px; }
+.shot img { max-width: 100%; max-height: 100%; min-width: 0; object-fit: contain; border-radius: 4px; border: 1px solid var(--border); display: block; }
+.shot p { color: var(--muted); margin: 0; }
+table { width: 100%; border-collapse: collapse; }
+.tasks { overflow: auto; }
+th, td { text-align: left; padding: 7px 16px; border-top: 1px solid var(--rule); font-weight: 400; }
+th { color: var(--muted); font-size: 12px; border-top: 0; }
+td.n, th.n { text-align: right; }
+td.pass { color: var(--positive); } td.failx { color: var(--negative); } td.run { color: var(--accent); }
+
+@media (max-width: 900px) {
+  body { height: auto; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 16px; }
+  .shot img { width: 100%; height: auto; }
+  .figures { gap: 8px 28px; }
+  .head, .bar { padding-left: 16px; padding-right: 16px; }
+  h1 { font-size: 22px; }
+  .side { grid-template-rows: auto auto; order: -1; }
+  .shot img { max-height: 46vh; }
+  .steps { max-height: 70vh; }
+  .row { grid-template-columns: 58px 50px minmax(0, 1fr); }
+  .row .time { grid-column: 3; text-align: left; }
+  .scope { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .row.new { animation: none; } .steps { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<header class="bar">
+  <svg class="mark" viewBox="0 0 22 22" aria-hidden="true"><path d="M4 3l13 7.2-5.6 1.5L8.6 18z" fill="none" stroke="#4a8ad6" stroke-width="1.6" stroke-linejoin="round"/></svg>
+  <span class="name">desk</span><span class="scope">live view of this Mac</span>
+  <span class="space"></span>
+  <span class="link" id="link" role="status">connecting</span>
+  <button class="stop" id="stop" type="button">Stop desk</button>
+</header>
+
+<div class="head">
+  <h1 id="title">Nothing has run yet</h1>
+  <p class="finding" id="finding">Start a task and its steps appear here as they happen.</p>
+  <ul class="figures" aria-label="This run">
+    <li><span class="v" id="f-time">0 s</span><span class="k" id="k-time">last task</span></li>
+    <li><span class="v" id="f-steps">0</span><span class="k">actions done</span></li>
+    <li><span class="v" id="f-gate">0<small></small></span><span class="k">safety decisions</span></li>
+    <li><span class="v" id="f-gatems">0 s</span><span class="k">spent deciding</span></li>
+    <li><span class="v" id="f-tasks">0 of 0</span><span class="k">tasks passed</span></li>
+  </ul>
+</div>
+
+<main>
+  <section aria-labelledby="h-steps">
+    <h2 id="h-steps">Steps <span id="steps-count"></span>
+      <button class="follow" id="follow" type="button" aria-pressed="true">Following the latest</button></h2>
+    <div class="steps" id="steps" tabindex="0">
+      <p class="empty" id="empty">No steps yet. Run <code>desk run "..."</code> or the benchmark and they show up here.</p>
+    </div>
+  </section>
+  <div class="side">
+    <section aria-labelledby="h-shot">
+      <h2 id="h-shot">What desk last saw <span id="shot-when"></span></h2>
+      <div class="shot" id="shot"><p>No screenshot yet.</p></div>
+    </section>
+    <section aria-labelledby="h-tasks">
+      <h2 id="h-tasks">Tasks <span id="tasks-sum"></span></h2>
+      <div class="tasks">
+        <table>
+          <thead><tr><th>Task</th><th>Result</th><th class="n">Time</th><th class="n">Steps</th></tr></thead>
+          <tbody id="tasks"><tr><td colspan="4" style="color:var(--muted)">No tasks yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const TOKEN = "__TOKEN__";
+const $ = id => document.getElementById(id);
+const S = { after: 0, follow: true, stopped: false, shot: "", tasks: [], cur: null, steps: 0,
+            gate: { rule: 0, jev: 0, haiku: 0, user: 0, other: 0 }, gateMs: 0, rows: 0, last: null, lastBad: null };
+const WORD = { ok: "ok", fail: "failed", held: "held", met: "met", notmet: "not met", refused: "refused",
+               step: "", sub: "", run: "", result: "", end: "", info: "" };
+
+function secs(ms) { return ms >= 10000 ? Math.round(ms / 1000) + " s" : (ms / 1000).toFixed(1) + " s"; }
+
+function addRow(ev, fresh) {
+  $("empty")?.remove();
+  const row = document.createElement("div");
+  row.className = "row " + ev.kind + (fresh ? " new" : "");
+  const cell = (cls, text) => { const s = document.createElement("span"); s.className = cls; s.textContent = text; row.append(s); return s; };
+  cell("t", ev.kind === "sub" ? "" : ev.t);
+  cell("s", WORD[ev.kind] ?? "");
+  const what = cell("what" + (ev.kind === "step" ? " cmd" : ""), ev.text);
+  const time = cell("time", "");
+  if (ev.ms != null) {
+    const b = document.createElement("b"); b.textContent = secs(ev.ms); time.append(b);
+    if (ev.by) time.append(`  ${ev.by}${ev.gate_ms ? " " + ev.gate_ms + " ms" : ""}`);
+  } else if (ev.at != null) time.textContent = ev.at + " s in";
+  if (ev.detail) what.title = ev.detail;
+  if (ev.kind === "task") { row.id = "task-" + (S.tasks.length - 1); cell_s(row).textContent = "running"; }
+  $("steps").append(row);
+  S.rows++;
+}
+function cell_s(row) { return row.querySelector(".s"); }
+
+function take(ev, fresh) {
+  if (ev.kind === "task") {
+    S.cur = { name: ev.text, result: "running", seconds: null, steps: null, start: ev.ts, row: S.tasks.length };
+    S.tasks.push(S.cur);
+  } else if (ev.kind === "run" && !S.cur) {
+    S.cur = { name: ev.text.slice(0, 60), result: "running", seconds: null, steps: null, start: ev.ts, row: -1, solo: true };
+    S.tasks.push(S.cur);
+  } else if (ev.kind === "taskend" || (ev.kind === "end" && S.cur && S.cur.solo)) {
+    const t = S.cur || {};
+    t.result = ev.kind === "taskend" ? (ev.passed ? "passed" : "failed") : (S.lastResult || "done");
+    t.seconds = ev.seconds; t.steps = ev.steps;
+    const head = document.getElementById("task-" + t.row);
+    if (head) { head.classList.add(t.result); cell_s(head).textContent = t.result; }
+    S.cur = null;
+    if (ev.kind === "taskend") return;      // shown in the task header and the table, not as a row
+  }
+  if (ev.kind === "result") S.lastResult = /RESULT: done/.test(ev.text) ? "done" : /needs_confirmation/.test(ev.text) ? "needs you" : "failed";
+  if (["ok", "fail"].includes(ev.kind)) S.steps++;
+  if (ev.by && ["ok", "fail", "held"].includes(ev.kind)) {
+    const k = ev.by in S.gate ? ev.by : "other";
+    S.gate[k]++; S.gateMs += ev.gate_ms || 0;
+  }
+  if (["fail", "held", "notmet", "refused"].includes(ev.kind)) S.lastBad = ev;
+  if (ev.kind === "task" || ev.kind === "run") S.lastBad = null;
+  S.last = ev;
+  addRow(ev, fresh);
+}
+
+function paint() {
+  const cur = S.cur, done = S.tasks.filter(t => t.result !== "running");
+  const passed = done.filter(t => t.result === "passed" || t.result === "done").length;
+  let title, cls = "";
+  if (S.stopped) { title = "Stopped. Nothing will be sent until you resume"; cls = "state-held"; }
+  else if (cur) title = "Running: " + cur.name;
+  else if (S.last && S.last.kind === "held") { title = "Waiting for your OK"; cls = "state-held"; }
+  else if (done.length) {
+    const t = done[done.length - 1];
+    title = `Idle. Last task ${t.result}` + (t.seconds != null ? ` in ${Math.round(t.seconds)} s` : "");
+    cls = t.result === "failed" ? "state-fail" : "";
+  } else title = S.rows ? "Idle" : "Nothing has run yet";
+  $("title").innerHTML = ""; const span = document.createElement("span"); span.className = cls; span.textContent = title; $("title").append(span);
+
+  const f = $("finding"); f.textContent = "";
+  if (S.lastBad) {
+    const b = document.createElement("b");
+    b.textContent = ({ fail: "Last failure: ", held: "Held for you: ", notmet: "Check not met: ", refused: "Refused: " })[S.lastBad.kind];
+    f.append(b, S.lastBad.text + (S.lastBad.detail ? " — " + S.lastBad.detail : ""));
+  } else if (S.last) f.append("Latest: " + S.last.text);
+  else f.append("Start a task and its steps appear here as they happen.");
+
+  const now = Date.now() / 1000;
+  $("f-time").textContent = cur ? Math.max(0, Math.round(now - cur.start)) + " s" : (done.length && done[done.length - 1].seconds != null ? Math.round(done[done.length - 1].seconds) + " s" : "0 s");
+  $("k-time").textContent = cur ? "current task" : "last task";
+  $("f-steps").textContent = S.steps;
+  const g = S.gate, n = g.rule + g.jev + g.haiku + g.user + g.other;
+  const parts = [["rule", g.rule], ["Jev", g.jev], ["Haiku", g.haiku], ["you", g.user]].filter(p => p[1]).map(p => `${p[1]} ${p[0]}`).join(" · ");
+  $("f-gate").innerHTML = ""; $("f-gate").append(String(n)); const sm = document.createElement("small"); sm.textContent = parts; $("f-gate").append(sm);
+  $("f-gatems").textContent = secs(S.gateMs);
+  $("f-tasks").textContent = `${passed} of ${done.length}`;
+  $("steps-count").textContent = S.rows ? S.rows + " lines" : "";
+
+  const tb = $("tasks");
+  if (S.tasks.length) {
+    tb.textContent = "";
+    S.tasks.forEach(t => {
+      const tr = document.createElement("tr");
+      const td = (text, cls) => { const c = document.createElement("td"); c.textContent = text; if (cls) c.className = cls; tr.append(c); };
+      td(t.name);
+      td(t.result, t.result === "running" ? "run" : (t.result === "failed" ? "failx" : "pass"));
+      td(t.seconds != null ? Math.round(t.seconds) + " s" : (t.result === "running" ? Math.round(now - t.start) + " s" : "–"), "n");
+      td(t.steps != null ? String(t.steps) : "–", "n");
+      tb.append(tr);
+    });
+    const total = done.reduce((a, t) => a + (t.seconds || 0), 0);
+    $("tasks-sum").textContent = done.length ? `${passed} of ${done.length} passed, ${Math.round(total)} s` : "";
+  }
+  const stop = $("stop");
+  stop.dataset.stopped = S.stopped; stop.textContent = S.stopped ? "Resume desk" : "Stop desk";
+}
+
+function showShot(shot) {
+  if (!shot || shot.name === S.shot) return;
+  S.shot = shot.name;
+  const img = new Image();
+  img.alt = "The latest screenshot desk took";
+  img.onload = () => { $("shot").textContent = ""; $("shot").append(img); };
+  img.src = `/shot/${encodeURIComponent(shot.name)}?k=${TOKEN}`;
+  $("shot-when").textContent = "taken " + shot.when;
+}
+
+async function poll() {
+  try {
+    const r = await fetch(`/events?after=${S.after}&k=${TOKEN}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    const fresh = S.after > 0;
+    d.events.forEach(ev => take(ev, fresh));
+    S.after = d.next; S.stopped = d.stopped;
+    showShot(d.shot);
+    $("link").textContent = "live"; $("link").className = "link";
+    if (d.events.length && S.follow) { const el = $("steps"); el.scrollTop = el.scrollHeight; }
+  } catch (e) {
+    $("link").textContent = "lost the connection to desk watch, retrying"; $("link").className = "link bad";
+  }
+  paint();
+}
+
+$("steps").addEventListener("scroll", () => {
+  const el = $("steps"), atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  if (atEnd !== S.follow) { S.follow = atEnd; setFollow(); }
+});
+function setFollow() {
+  $("follow").setAttribute("aria-pressed", S.follow);
+  $("follow").textContent = S.follow ? "Following the latest" : "Jump to the latest";
+}
+$("follow").addEventListener("click", () => { S.follow = true; setFollow(); const el = $("steps"); el.scrollTop = el.scrollHeight; });
+$("stop").addEventListener("click", async () => {
+  const stop = $("stop"); stop.disabled = true;
+  try { await fetch(S.stopped ? "/resume" : "/stop", { method: "POST", headers: { "X-Desk-Token": TOKEN } }); } catch (e) {}
+  stop.disabled = false; poll();
+});
+poll(); setInterval(poll, 700);
+</script>
+</body>
+</html>
