@@ -290,10 +290,55 @@ def front_app() -> str:
     return next((w.get("app_name", "") for w in windows() if w.get("is_focused")), "")
 
 
+def window_number(w: dict) -> int:
+    digits = str(w.get("id", "")).removeprefix("w-")
+    return int(digits) if digits.isdigit() else 0
+
+
 def app_window(app: str, fresh: bool = False) -> dict | None:
-    wins = [w for w in windows(fresh) if w.get("app_name", "").lower() == app.lower() and w.get("visible", True)]
-    wins.sort(key=lambda w: (not w.get("is_focused"), -(w["bounds"]["width"] * w["bounds"]["height"])))
+    """The window of an app to work in: the one desk already chose, else the focused one, else the
+    newest. An app can have several windows, even with the same title."""
+    wins = [w for w in windows(fresh) if w.get("app_name", "").lower() == app.lower() and w.get("visible", True)
+            and w["bounds"]["height"] > 60]
+    chosen = _CHOSEN.get(app.lower())
+    wins.sort(key=lambda w: (w.get("id") != chosen, not w.get("is_focused"), -window_number(w)))
     return wins[0] if wins else None
+
+
+_CHOSEN: dict[str, str] = {}  # app name -> the window id desk is working in, for this command
+
+
+def scoped(app: str) -> list[str]:
+    """How to address an app for agent-desktop: by name, or by window once one had to be chosen."""
+    wid = _CHOSEN.get(app.lower()) or load_chosen().get(app.lower())
+    return ["--window-id", wid] if wid else ["--app", app]
+
+
+def load_chosen() -> dict:
+    """Window choices that outlive one command, in their own file so no command overwrites them."""
+    try:
+        return json.loads((HOME / "windows.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def ad_app(command: str, app: str, *rest: str, **kw) -> dict:
+    """Run an agent-desktop command against an app, settling which window is meant when the app has
+    several (or the remembered one has gone)."""
+    env = ad(command, *scoped(app), *rest, **kw)
+    code = (env.get("error") or {}).get("code")
+    if env.get("ok") or code not in ("AMBIGUOUS_TARGET", "WINDOW_NOT_FOUND", "ACTION_NOT_SUPPORTED", "APP_NOT_FOUND", "INVALID_ARGS"):
+        return env
+    chosen = load_chosen()
+    had = chosen.pop(app.lower(), None) or _CHOSEN.pop(app.lower(), None)
+    win = app_window(app, fresh=True)
+    if code == "AMBIGUOUS_TARGET" and win:
+        chosen[app.lower()] = _CHOSEN[app.lower()] = win["id"]
+    elif not had:
+        return env  # nothing was remembered and nothing is ambiguous: the error stands
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / "windows.json").write_text(json.dumps(chosen))
+    return ad(command, *scoped(app), *rest, **kw)
 
 
 def display_for(bounds: dict | None) -> dict:
@@ -553,7 +598,7 @@ def is_secret(role: str, name: str) -> bool:
 
 def read_app(app: str) -> dict:
     """One read of an app's accessibility tree, flattened. Everything else is derived from this."""
-    env = ad("snapshot", "--app", app, "--compact", "--include-bounds", "--max-depth", "20", "--timeout-ms", "8000")
+    env = ad_app("snapshot", app, "--compact", "--include-bounds", "--max-depth", "20", "--timeout-ms", "8000")
     if not env.get("ok"):
         return {"ok": False, "error": ad_error(env), "nodes": [], "window": {}, "app": app}
     data = env["data"]
@@ -1137,7 +1182,7 @@ def describe(kind: str, a, state: dict) -> dict:
 
 def menu_items(app: str) -> list[dict]:
     """Items of the menu or pop-up list that is open in the app, with fresh refs."""
-    env = ad("snapshot", "--app", app, "--surface", "menu", "-i", "--compact")
+    env = ad_app("snapshot", app, "--surface", "menu", "-i", "--compact")
     found: list[dict] = []
 
     def walk(node: dict) -> None:
@@ -1155,7 +1200,17 @@ def physical(*args: str, stdin: str | None = None) -> dict:
     """Real mouse or keyboard input. The user's own input wins: this waits until they have stopped."""
     wait_for_user_idle()
     try:
-        return ad(*args, headed=True, stdin=stdin)
+        env = ad(*args, headed=True, stdin=stdin)
+        if undelivered(env) == "not_delivered" and (env.get("error") or {}).get("code") == "ACTION_FAILED":
+            # The window lost the front just as input was due (another app took it). Nothing was
+            # sent, so one more try is safe.
+            time.sleep(0.6)
+            wait_for_user_idle()
+            env = ad(*args, headed=True, stdin=stdin)
+            if undelivered(env) == "not_delivered" and "main-window" in str((env.get("error") or {}).get("message")):
+                env["error"]["suggestion"] = ("this window will not take real input (it can happen after a screen lock). "
+                                              "Open the page or document in a new window and work there.")
+        return env
     finally:
         (HOME / "last-input").touch()
 
@@ -1209,7 +1264,7 @@ def perform(kind: str, a, target: dict, state: dict) -> dict:
         items = menu_items(app)
         match = [i for i in items if i["name"].strip().lower() == a.text.strip().lower()]
         if len(match) != 1:
-            ad("press", "escape", "--app", app, headed=True)
+            ad("press", "escape", *scoped(app), headed=True)
             names = ", ".join(i["name"] for i in items[:25]) or "none found"
             return {"ok": False, "error": {"code": "NO_SUCH_OPTION", "message":
                     f"no single option named {a.text!r}; the list was closed again. Options: {names}"}}
@@ -1231,7 +1286,7 @@ def perform(kind: str, a, target: dict, state: dict) -> dict:
                 "disposition": {"delivery": "delivered_unverified", "retry": "look first"}}}
 
     if kind == "press":
-        args = ["press", a.combo] + (["--app", target["app"]] if target.get("app") else [])
+        args = ["press", a.combo] + (scoped(target["app"]) if target.get("app") else [])
         if a.headed:
             return physical(*args)
         env = ad(*args)
@@ -1693,6 +1748,13 @@ def cmd_run(a) -> int:
                         continue  # the structured final answer, not a step
                     steps += 1
                     print(f"[{time.time() - t0:5.1f}s] {what.replace(str(me), 'desk')[:150]}", flush=True)
+            elif ev.get("type") == "user":
+                # A command the sandbox refused (anything but this script and its screenshots) did not run.
+                for block in (ev.get("message") or {}).get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                        said = str(block.get("content"))
+                        if "requires approval" in said or "haven't granted" in said:
+                            print("         refused by the sandbox: only desk commands and its screenshots are allowed", flush=True)
             elif ev.get("type") == "result":
                 out = ev.get("structured_output")
                 if isinstance(out, dict) and out.get("outcome"):

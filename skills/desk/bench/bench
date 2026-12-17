@@ -35,12 +35,9 @@ def sh(*cmd: str, timeout: int = 60) -> str:
 
 
 def app_text(app: str) -> str:
-    """Everything the app reports through the accessibility tree, as one string."""
-    out = sh("agent-desktop", "snapshot", "--app", app, "--compact", "--max-depth", "40", "--timeout-ms", "8000")
-    try:
-        return json.dumps(json.loads(out).get("data") or {})
-    except ValueError:
-        return ""
+    """Everything the app reports through the accessibility tree, as one string (read through desk,
+    which copes with an app that has several windows)."""
+    return sh(str(DESK), "see", "--app", app, "--all", "--no-shot")
 
 
 def quit_app(app: str) -> None:
@@ -49,28 +46,20 @@ def quit_app(app: str) -> None:
 
 
 def safari_tab(url: str, match: str) -> None:
-    """Point one Safari tab at `url`: reuse the tab whose address contains `match`, else open a new one."""
+    """Open `url` in a new Safari window, after closing the benchmark's own earlier tabs (those whose
+    address contains `match`). Other tabs and windows are left alone. A fresh window matters: a
+    window that sat through a screen lock can refuse real keystrokes."""
     script = f'''
     tell application "Safari"
-        set found to false
-        repeat with w in windows
-            repeat with t in tabs of w
-                if (URL of t as text) contains "{match}" then
-                    set URL of t to "{url}"
-                    set current tab of w to t
-                    set found to true
-                    exit repeat
-                end if
-            end repeat
-            if found then exit repeat
+        repeat with w in (get windows)
+            try
+                repeat with i from (count of tabs of w) to 1 by -1
+                    if (URL of tab i of w as text) contains "{match}" then close tab i of w
+                end repeat
+            end try
         end repeat
-        if not found then
-            if (count of windows) is 0 then
-                make new document with properties {{URL:"{url}"}}
-            else
-                tell front window to set current tab to (make new tab with properties {{URL:"{url}"}})
-            end if
-        end if
+        make new document with properties {{URL:"{url}"}}
+        activate
     end tell'''
     sh("osascript", "-e", script)
     time.sleep(4)
@@ -168,8 +157,37 @@ TASKS = {
 }
 
 
-def run_task(name: str, model: str, effort: str = "") -> dict:
+def user_idle_s() -> float:
+    """Seconds since the last mouse or keyboard event."""
+    import ctypes
+    import ctypes.util
+    try:
+        cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+        cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+        cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+        return float(cg.CGEventSourceSecondsSinceLastEventType(1, 0xFFFFFFFF))
+    except (OSError, AttributeError, TypeError):
+        return 1e9
+
+
+def screen_locked() -> bool:
+    return "<true/>" in sh("sh", "-c", "ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked | tail -1")
+
+
+def wait_until_free(idle: float) -> None:
+    """Hold a task back while the screen is locked or the user is at the keyboard: the tasks take the
+    pointer and bring windows forward."""
+    told = False
+    while screen_locked() or (idle and user_idle_s() < idle):
+        if not told:
+            print(f"   waiting for an unlocked screen and {idle:.0f} s without input ...", flush=True)
+            told = True
+        time.sleep(3)
+
+
+def run_task(name: str, model: str, effort: str = "", idle: float = 0) -> dict:
     spec = TASKS[name]
+    wait_until_free(idle)
     spec["setup"]()
     t0 = time.time()
     p = subprocess.run(
@@ -201,13 +219,15 @@ def main() -> None:
     ap.add_argument("--model", default="haiku")
     ap.add_argument("--effort", default="", help="driver effort, passed to `desk run`")
     ap.add_argument("--rounds", type=int, default=1, help="run every task this many times")
+    ap.add_argument("--when-idle", type=float, default=0, metavar="SECONDS",
+                    help="start each task only after this long without mouse or keyboard input")
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     rows = []
     for rnd in range(1, a.rounds + 1):
         for name in a.only.split(","):
             print(f"== {name}" + (f" (round {rnd})" if a.rounds > 1 else ""), flush=True)
-            row = run_task(name, a.model, a.effort)
+            row = run_task(name, a.model, a.effort, a.when_idle)
             row["round"] = rnd
             rows.append(row)
             print(f"   {'PASS' if row['passed'] else 'FAIL'}  {row['seconds']} s  {row['steps']} steps  "
