@@ -16,11 +16,18 @@ D=~/.claude/skills/desk/scripts/desk
 
 ## Hand the task to Haiku first
 
-For a task of more than a step or two, let Haiku drive and supervise it:
+Give `run` the request in plain words and let it choose how to do it:
 
 ```sh
 "$D" run "In Notes, add the line 'milk' to the note called Shopping"
 ```
+
+A request that is plainly one action ("click the Preview button in Safari",
+"press cmd+t in Safari", "open Notes", `type "milk" into the search field in
+Notes`) is done directly, with no driver: the element is found by its name, or
+picked by Jev when the wording differs, and the action goes through the same
+safety gate. That takes two or three seconds. Anything longer, or anything
+desk is not sure about, goes to the driver.
 
 `run` starts a headless Haiku that works through this same script, prints each
 step as it goes, and ends with one line: `RESULT: done`, `RESULT: failed` or

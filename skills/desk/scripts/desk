@@ -359,9 +359,12 @@ def jev_key() -> str:
     return key
 
 
-def jev(questions: dict[str, str], text: str, image: Path | None = None) -> tuple[dict[str, float], int]:
-    """Ask Jev yes/no questions about one situation. Returns ({name: probability of yes}, ms).
-    Raises Fail on any error, so the caller can fall back to Haiku."""
+def jev(questions: dict[str, str], text: str, image: Path | None = None,
+        choices: dict[str, list[str]] | None = None) -> tuple[dict, int]:
+    """Ask Jev questions about one situation. A question is yes/no unless `choices` lists options
+    for it. Returns ({name: probability of yes, or (chosen option, its probability)}, ms).
+    Raises Fail on any error, so the caller can fall back."""
+    choices = choices or {}
     import urllib.error
     import urllib.request
     import uuid
@@ -370,7 +373,9 @@ def jev(questions: dict[str, str], text: str, image: Path | None = None) -> tupl
         raise Fail("no TypeSafe key")
     state: dict = {"text": text, "context": {}}
     body: dict = {"model": os.environ.get("DESK_JEV_MODEL", "jev-latest"), "state": state,
-                  "questions": {name: {"instructions": q, "type": "noul"} for name, q in questions.items()}}
+                  "questions": {name: ({"instructions": q, "type": "choice", "criteria": {o: o for o in choices[name]}}
+                                       if name in choices else {"instructions": q, "type": "noul"})
+                                for name, q in questions.items()}}
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     if image is not None:
         asset = str(uuid.uuid4())
@@ -396,16 +401,33 @@ def jev(questions: dict[str, str], text: str, image: Path | None = None) -> tupl
              reply=f"{type(e).__name__}{detail}", failed=True, **trace)
         raise Fail(f"Jev did not answer ({type(e).__name__})")
     ms = int((time.time() - t0) * 1000)
-    out: dict[str, float] = {}
+    out: dict = {}
     answers = reply.get("answers") if isinstance(reply, dict) else None
     shown = json.dumps(reply, ensure_ascii=False)[:2000]
+
+    def unusable() -> Fail:
+        live("model", "unusable answer, falling back", ms=ms, reply=shown, failed=True, **trace)
+        return Fail("Jev gave no usable answer")  # never guess from a malformed reply
+
     for name in questions:
-        p = ((answers or {}).get(name) or {}).get("noul")
+        row = (answers or {}).get(name) or {}
+        if name in choices:
+            probs = row.get("probabilities") or {}
+            if isinstance(probs, list):
+                probs = {str(x.get("value")): x.get("probability") for x in probs if isinstance(x, dict)}
+            pick = row.get("choice")
+            p = probs.get(pick) if isinstance(probs, dict) else None
+            if pick not in choices[name] or isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 <= p <= 1:
+                raise unusable()
+            out[name] = (pick, float(p))
+            continue
+        p = row.get("noul")
         if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 <= p <= 1:
-            live("model", "unusable answer, falling back to Haiku", ms=ms, reply=shown, failed=True, **trace)
-            raise Fail("Jev gave no usable answer")  # never guess from a malformed reply
+            raise unusable()
         out[name] = float(p)
-    live("model", ", ".join(f"{name} {p:.2f}" for name, p in out.items()), ms=ms, reply=shown, probs=out, **trace)
+    said = ", ".join(f"{name} {v[0]!r} {v[1]:.2f}" if isinstance(v, tuple) else f"{name} {v:.2f}" for name, v in out.items())
+    live("model", said, ms=ms, reply=shown, probs={k: v for k, v in out.items() if not isinstance(v, tuple)} or None,
+         picked={k: list(v) for k, v in out.items() if isinstance(v, tuple)} or None, **trace)
     return out, ms
 
 
@@ -446,7 +468,8 @@ def windows(app: str, fresh: bool = False) -> list[dict]:
         return []
     if key not in _WINDOWS or fresh:
         env = ad("list-windows", "--app", app)
-        _WINDOWS[key] = (env.get("data") or []) if env.get("ok") else []
+        data = env.get("data") if env.get("ok") else None
+        _WINDOWS[key] = [w for w in data if isinstance(w, dict) and w.get("bounds")] if isinstance(data, list) else []
     return _WINDOWS[key]
 
 
@@ -482,35 +505,31 @@ _CHOSEN: dict[str, str] = {}  # app name -> the window id desk is working in, fo
 
 
 def scoped(app: str) -> list[str]:
-    """How to address an app for agent-desktop: by name, or by window once one had to be chosen."""
-    wid = _CHOSEN.get(app.lower()) or load_chosen().get(app.lower())
-    return ["--window-id", wid] if wid else ["--app", app]
-
-
-def load_chosen() -> dict:
-    """Window choices that outlive one command, in their own file so no command overwrites them."""
-    try:
-        return json.loads((HOME / "windows.json").read_text())
-    except (OSError, ValueError):
-        return {}
+    """How to address an app for agent-desktop. With one window, by name. With several, by the
+    window to work in (the focused one, else the newest): left to itself, agent-desktop may read a
+    window that is not the one in front."""
+    key = app.lower()
+    if key not in _CHOSEN:
+        wins = [w for w in windows(app) if w.get("visible", True) and w["bounds"]["height"] > 60]
+        win = app_window(app) if len(wins) > 1 else None
+        _CHOSEN[key] = win["id"] if win else ""
+    return ["--window-id", _CHOSEN[key]] if _CHOSEN[key] else ["--app", app]
 
 
 def ad_app(command: str, app: str, *rest: str, **kw) -> dict:
-    """Run an agent-desktop command against an app, settling which window is meant when the app has
-    several (or the remembered one has gone)."""
+    """Run an agent-desktop command against an app's working window. If that fails because the
+    window has gone or the choice was ambiguous, look again once."""
     env = ad(command, *scoped(app), *rest, **kw)
     code = (env.get("error") or {}).get("code")
-    if env.get("ok") or code not in ("AMBIGUOUS_TARGET", "WINDOW_NOT_FOUND", "ACTION_NOT_SUPPORTED", "APP_NOT_FOUND", "INVALID_ARGS"):
+    if env.get("ok") or code not in ("AMBIGUOUS_TARGET", "WINDOW_NOT_FOUND", "ACTION_NOT_SUPPORTED", "INVALID_ARGS"):
         return env
-    chosen = load_chosen()
-    had = chosen.pop(app.lower(), None) or _CHOSEN.pop(app.lower(), None)
-    win = app_window(app, fresh=True)
-    if code == "AMBIGUOUS_TARGET" and win:
-        chosen[app.lower()] = _CHOSEN[app.lower()] = win["id"]
-    elif not had:
-        return env  # nothing was remembered and nothing is ambiguous: the error stands
-    HOME.mkdir(parents=True, exist_ok=True)
-    (HOME / "windows.json").write_text(json.dumps(chosen))
+    before = _CHOSEN.pop(app.lower(), None)
+    windows(app, fresh=True)
+    if code == "AMBIGUOUS_TARGET":
+        win = app_window(app)
+        _CHOSEN[app.lower()] = win["id"] if win else ""
+    if scoped(app) == (["--window-id", before] if before else ["--app", app]):
+        return env  # nothing different to try
     return ad(command, *scoped(app), *rest, **kw)
 
 
@@ -2100,6 +2119,154 @@ RESULT_SCHEMA = json.dumps({
 })
 
 
+# ---------------------------------------------------------------- one-step requests, without a driver
+ROLE_WORDS = r"(?:button|link|tab|checkbox|check box|radio button|option|field|text field|box|menu|menu item|key|icon|switch|toggle)"
+APP_TAIL = r"(?:\s+(?:in|on|of)\s+(?:the\s+)?(?P<app>[A-Z0-9][\w .+&-]{0,40}?)(?:\s+(?:app|window))?)?"
+INSTANT_OPEN = re.compile(r"^(?i:open|launch|start|switch to|bring up|show)\s+(?:the\s+)?(?P<app>[A-Z0-9][\w .+&-]{0,40}?)(?:\s+app)?$")
+INSTANT_TYPE = re.compile(r"^(?:type|enter|write|put)\s+(?P<q>[\"'“‘])(?P<text>.+?)[\"'”’]\s+(?:in|into|in to)\s+(?P<what>.+?)" + APP_TAIL + "$", re.I)
+INSTANT_CLICK = re.compile(r"^(?i:click|press|tap|hit|push|choose|select|pick|tick|check|untick|uncheck|toggle|open)\s+(?i:on\s+)?(?P<what>.+?)" + APP_TAIL + "$")
+INSTANT_KEY = re.compile(r"^(?:press|hit)\s+(?P<combo>(?:(?:cmd|command|ctrl|control|alt|option|opt|shift)\s*\+\s*)+[\w=\-\[\]]+|return|enter|escape|esc|tab|space|delete|backspace|up|down|left|right|pageup|pagedown|home|end|f\d{1,2})"
+                         r"(?:\s+key)?" + APP_TAIL + "$", re.I)
+SEVERAL_STEPS = re.compile(r"\b(and|then|after|before|next|also|finally)\b|[;\n]|[.!?]\s+\S", re.I)
+NONE_OF_THESE = "none of these"
+PICK_SURE = 0.8  # Jev's choice is used only at or above this
+
+
+def app_installed(name: str) -> bool:
+    name = name.strip()
+    if any((Path(d) / f"{name}.app").exists() for d in ("/Applications", "/System/Applications", "/System/Applications/Utilities",
+                                                         str(Path.home() / "Applications"), "/Applications/Utilities")):
+        return True
+    return bool(windows(name))
+
+
+def plain_target(what: str) -> str:
+    """'the Preview button' -> 'preview': the words that name the element."""
+    what = re.sub(r"^(?:on\s+)?(?:the|a|an|my)\s+", "", what.strip(), flags=re.I)
+    what = re.sub(r"\s+" + ROLE_WORDS + r"$", "", what, flags=re.I)
+    return clean(what).strip(" \"'“”‘’.")
+
+
+def pick_element(app: str, what: str, task: str) -> tuple[dict | None, str]:
+    """Find the one element a short request means. Returns (node, how it was found), or (None, why not)."""
+    rd = read_app(app)
+    if not rd["ok"]:
+        return None, f"could not read {app}"
+    state = load_state()
+    remember_read(state, rd)
+    save_state(state)
+    nodes = [n for n in rd["nodes"] if n["ref"] and n["name"] and "disabled" not in n["states"]]
+    if any(n["zone"] for n in nodes):
+        nodes = [n for n in nodes if n["zone"]]  # an open sheet, dialog or menu covers the rest
+    want = plain_target(what)
+    exact = [n for n in nodes if clean(n["name"]).strip() == want]
+    if len(exact) == 1:
+        return exact[0], "exact name"
+    # Otherwise ask Jev to choose, and take its answer only when it is sure.
+    labels: dict[str, dict] = {}
+    twins: set[str] = set()
+    for n in nodes[:90]:
+        label = f'{n["role"]} "{n["name"][:60]}"'
+        if label in labels:
+            twins.add(label)
+        labels[label] = n
+    if len(labels) < 1:
+        return None, "the app shows no named elements"
+    question = ("The user asked for one action in an app. Which of the app's elements is the one they mean? "
+                f"Choose '{NONE_OF_THESE}' if no element clearly matches. The request: {task}")
+    try:
+        out, _ms = jev({"pick": question}, f"Request: {task}\nApp: {app}\nElements:\n" + "\n".join(labels),
+                       choices={"pick": list(labels) + [NONE_OF_THESE]})
+    except Fail as e:
+        return None, f"no quick answer ({e})"
+    label, p = out["pick"]
+    if label == NONE_OF_THESE or p < PICK_SURE:
+        return None, f"no element clearly matches ({label!r}, {p:.2f})"
+    if label in twins:
+        return None, f"several elements are called {label}"
+    return labels[label], f"picked by Jev ({p:.2f})"
+
+
+def instant(task: str) -> list[str] | tuple[None, str]:
+    """A one-step request as a single desk command (its arguments), or (None, why it is not one).
+    Only requests that are plainly one action qualify; anything else goes to the driver."""
+    text = " ".join(task.strip().split())
+    text = re.sub(r"^(?:please|can you|could you|pls)\s+", "", text, flags=re.I).rstrip(".!")
+    if not text or len(text) > 140:
+        return None, "not a short request"
+    m = INSTANT_TYPE.match(text)
+    without_quotes = text.replace(m.group("text"), "") if m else text
+    if SEVERAL_STEPS.search(without_quotes):
+        return None, "more than one step"
+    k = INSTANT_KEY.match(text)
+    if k:
+        app = (k.group("app") or front_app()).strip()
+        return ["press", k.group("combo").lower().replace(" ", ""), "--app", app, "--why", task]
+    o = INSTANT_OPEN.match(text)
+    if o and app_installed(o.group("app")):
+        return ["open", o.group("app").strip(), "--why", task]
+    c = m or INSTANT_CLICK.match(text)
+    if not c:
+        return None, "not a single click, key, typing or open request"
+    app, what = (c.group("app") or "").strip(), c.group("what")
+    if app and not app_installed(app):
+        # "in Reply All" is part of the element's name, not an app.
+        app, what = "", text[c.start("what"):]
+    app = app or front_app() or ""
+    if not app or app in USER_ONLY_APPS:
+        return None, "no app to act in"
+    node, how = pick_element(app, what, task)
+    if node is None:
+        return None, how
+    live("info", f'instant: {node["role"]} "{node["name"]}" in {app}, {how}')
+    if m:
+        return ["type", node["ref"], m.group("text"), "--why", task]
+    if node["role"] == "combobox" and re.match(r"(?:choose|select|pick)\b", text, re.I):
+        return None, "choosing a value from a list needs the driver"
+    return ["click", node["ref"], "--why", task]
+
+
+def run_instant(a) -> int | None:
+    """Carry out a one-step request directly. Returns the exit code, or None to hand over to the driver."""
+    t0 = time.time()
+    plan = instant(a.task)
+    if isinstance(plan, tuple):
+        live("info", f"not instant ({plan[1]}): handing to the driver")
+        return None
+    me = Path(__file__).resolve()
+    shown = "desk " + " ".join(shlex.quote(x) for x in plan)
+    live("run", a.task[:300], model="instant")
+    live("step", shown[:260], at=round(time.time() - t0, 1))
+    print(f"[{time.time() - t0:5.1f}s] {shown[:200]}   (one-step request, no driver)", flush=True)
+    args = build_parser().parse_args(plan)
+    try:
+        code = args.fn(args)
+    except SystemExit as e:
+        code = int(e.code or 0)
+        if code == 3:
+            token = (load_state().get("pending") or {}).get("token", "")
+            line = f"{me} {' '.join(shlex.quote(x) for x in plan)} --confirm {token}"
+            print("To go ahead after the user agrees, run exactly:\n  " + line)
+            result = "RESULT: needs_confirmation - " + line
+    except Fail as e:
+        print(f"desk: {e}")
+        code = e.code
+        if code == 3:
+            result = f"RESULT: failed - {e}"
+    seconds = round(time.time() - t0, 1)
+    if code == 0:
+        result = f"RESULT: done - did it in one step: {shown}. Read the output above for what changed."
+    elif code != 3:
+        live("info", "the one-step attempt failed: handing to the driver")
+        return None
+    print(result)
+    print(f"driver: none (one-step request), 1 step, {seconds} s")
+    live("result", result[:500])
+    live("end", f"1 step, {seconds} s", seconds=seconds, steps=1)
+    log(cmd="run", task=a.task[:200], result={0: "done", 3: "needs_user"}.get(code, "failed"), steps=1, ms=int(seconds * 1000), model="instant")
+    return code
+
+
 def driver_context(task: str) -> str:
     """What the driver would otherwise spend its first turn finding out: which app is in front,
     and, when the task is about that app, its elements."""
@@ -2125,6 +2292,11 @@ def cmd_run(a) -> int:
     if os.environ.get("DESK_DRIVER"):
         raise Fail("desk run cannot be started from inside a driver", 2)
     guard_before_acting("run")
+    if not a.no_instant:
+        jev_key()
+        code = run_instant(a)
+        if code is not None:
+            return code
     me = Path(__file__).resolve()
     skill = (me.parent.parent / "SKILL.md").read_text()
     skill = re.sub(r"\A---.*?---\s*", "", skill, flags=re.S)  # drop the frontmatter
@@ -2351,6 +2523,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-turns", type=int, default=60)
     s.add_argument("--effort", default=os.environ.get("DESK_DRIVER_EFFORT", ""), help="driver effort: low, medium, high (default: the model's own)")
     s.add_argument("--timeout", type=int, default=420, help="seconds before the driver is stopped")
+    s.add_argument("--no-instant", action="store_true", help="always use the driver, even for a one-step request")
     s.set_defaults(fn=cmd_run)
 
     s = sub.add_parser("watch", help="follow what a driver or benchmark is doing, live")
