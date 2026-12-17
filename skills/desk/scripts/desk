@@ -491,11 +491,16 @@ def window_number(w: dict) -> int:
     return int(digits) if digits.isdigit() else 0
 
 
+def workable(w: dict) -> bool:
+    """A window desk can work in. A sheet or panel shows up in the list as a window of its own that
+    cannot be read by itself: its contents belong to the window it is attached to."""
+    return bool(w.get("visible", True)) and w.get("accessible", True) is not False and w["bounds"]["height"] > 60
+
+
 def app_window(app: str, fresh: bool = False) -> dict | None:
     """The window of an app to work in: the one desk already chose, else the focused one, else the
     newest. An app can have several windows, even with the same title."""
-    wins = [w for w in windows(app, fresh) if w.get("app_name", "").lower() == app.lower() and w.get("visible", True)
-            and w["bounds"]["height"] > 60]
+    wins = [w for w in windows(app, fresh) if w.get("app_name", "").lower() == app.lower() and workable(w)]
     chosen = _CHOSEN.get(app.lower())
     wins.sort(key=lambda w: (w.get("id") != chosen, not w.get("is_focused"), -window_number(w)))
     return wins[0] if wins else None
@@ -510,7 +515,7 @@ def scoped(app: str) -> list[str]:
     window that is not the one in front."""
     key = app.lower()
     if key not in _CHOSEN:
-        wins = [w for w in windows(app) if w.get("visible", True) and w["bounds"]["height"] > 60]
+        wins = [w for w in windows(app) if workable(w)]
         win = app_window(app) if len(wins) > 1 else None
         _CHOSEN[key] = win["id"] if win else ""
     return ["--window-id", _CHOSEN[key]] if _CHOSEN[key] else ["--app", app]
@@ -2328,8 +2333,15 @@ def cmd_run(a) -> int:
     t0 = time.time()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, env=env, cwd=HOME)
-    proc.stdin.write(a.task + driver_context(a.task) + "\n")
-    proc.stdin.close()
+    try:
+        proc.stdin.write(a.task + driver_context(a.task) + "\n")
+        proc.stdin.close()
+    except BrokenPipeError:
+        proc.wait()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+        raise Fail("the driver could not be started (the claude command exited at once). Run it again; "
+                   "if it keeps happening, try `claude -p hello` to see the error.")
     final, steps, cost, turns, usage = "", 0, None, None, {}
     # Where the time goes: the model thinking between commands, and the commands themselves.
     think, tools, mark, first_model = 0.0, 0.0, t0, None
