@@ -221,8 +221,29 @@ def live(kind: str, text: str, **fields) -> None:
         pass
 
 
+def keep_evidence(image: Path | None) -> str | None:
+    """Keep a copy of the picture a decision model was sent, so the live view can show it. Returns
+    its file name. The copies are pruned with the other screenshots."""
+    if image is None:
+        return None
+    try:
+        SHOTS.mkdir(parents=True, exist_ok=True)
+        name = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}-sent.jpg"
+        (SHOTS / name).write_bytes(Path(image).read_bytes())
+        return name
+    except OSError:
+        return None
+
+
 def live_line(ev: dict) -> str:
     """An event as one line of text, for the terminal view."""
+    if ev.get("kind") == "model":
+        head = f"{ev.get('t', '')}    {ev.get('who', '?').upper():5} {ev.get('text', '')}  [{ev.get('ms', 0)} ms]"
+        sent = "\n".join("             > " + ln for ln in str(ev.get("sent", "")).splitlines()[:12])
+        asked = "\n".join(f"             ? {k}: {q[:150]}" for k, q in (ev.get("questions") or {}).items())
+        pic = f"\n             + picture {ev['image']}" if ev.get("image") else ""
+        reply = "\n             < " + str(ev.get("reply", ""))[:400].replace("\n", " ")
+        return head + "\n" + asked + ("\n" if asked and sent else "") + sent + pic + reply
     word = {"ok": "  ok   ", "fail": "  FAIL ", "held": "  HELD ", "met": "  MET  ", "notmet": "  NOT  ", "refused": "       refused:",
             "task": "==", "taskend": "PASS " if ev.get("passed") else "FAIL ", "run": "RUN  ", "end": "END  ", "sub": "        ",
             "step": f"[{ev.get('at', 0):5.1f}s]", "result": "", "info": "  "}.get(ev.get("kind"), "")
@@ -298,9 +319,13 @@ def haiku(system: str, text: str, image: Path | None = None, timeout: int = 60) 
         except ValueError:
             continue
         if ev.get("type") == "result":
+            said = str(ev.get("result", ""))
+            live("model", said.strip().replace("\n", " ")[:160], ms=ms, who="haiku", model=MODEL,
+                 questions={"instructions": system}, sent=text, image=keep_evidence(image), reply=said[:2000],
+                 failed=bool(ev.get("is_error")) or None)
             if ev.get("is_error"):
-                raise Fail(f"the {MODEL} decision failed: {str(ev.get('result'))[:200]}")
-            return str(ev.get("result", "")), ms
+                raise Fail(f"the {MODEL} decision failed: {said[:200]}")
+            return said, ms
     raise Fail(f"the {MODEL} decision returned nothing: {p.stderr.strip()[:200]}")
 
 
@@ -353,20 +378,34 @@ def jev(questions: dict[str, str], text: str, image: Path | None = None) -> tupl
         body["assets"] = {asset: {"type": "image", "format": "jpg", "data_base64": base64.b64encode(image.read_bytes()).decode()}}
         headers["TypeSafe-Danger-Zone-Images"] = "true"
     req = urllib.request.Request(JEV_URL, data=json.dumps(body).encode(), headers=headers, method="POST")
+    # What goes in the live log: everything sent except the key and the picture's bytes.
+    trace = {"who": "jev", "model": body["model"], "questions": questions, "sent": text, "image": keep_evidence(image)}
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=JEV_TIMEOUT_S) as r:
-            reply = json.loads(r.read())
+            raw = r.read()
+        reply = json.loads(raw)
     except (urllib.error.URLError, OSError, ValueError) as e:
+        detail = ""
+        if isinstance(e, urllib.error.HTTPError):
+            try:
+                detail = f" HTTP {e.code}: " + e.read().decode("utf-8", "replace")[:300]
+            except OSError:
+                detail = f" HTTP {e.code}"
+        live("model", "no answer, falling back to Haiku", ms=int((time.time() - t0) * 1000),
+             reply=f"{type(e).__name__}{detail}", failed=True, **trace)
         raise Fail(f"Jev did not answer ({type(e).__name__})")
     ms = int((time.time() - t0) * 1000)
     out: dict[str, float] = {}
     answers = reply.get("answers") if isinstance(reply, dict) else None
+    shown = json.dumps(reply, ensure_ascii=False)[:2000]
     for name in questions:
         p = ((answers or {}).get(name) or {}).get("noul")
         if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 <= p <= 1:
+            live("model", "unusable answer, falling back to Haiku", ms=ms, reply=shown, failed=True, **trace)
             raise Fail("Jev gave no usable answer")  # never guess from a malformed reply
         out[name] = float(p)
+    live("model", ", ".join(f"{name} {p:.2f}" for name, p in out.items()), ms=ms, reply=shown, probs=out, **trace)
     return out, ms
 
 
@@ -1876,7 +1915,7 @@ def read_events(after: int) -> tuple[list[dict], int]:
 
 
 def latest_shot() -> dict | None:
-    shots = sorted(p for p in SHOTS.glob("2*.jpg"))
+    shots = sorted(p for p in SHOTS.glob("2*.jpg") if not p.name.endswith("-sent.jpg"))
     if not shots:
         return None
     return {"name": shots[-1].name, "when": time.strftime("%H:%M:%S", time.localtime(shots[-1].stat().st_mtime))}
@@ -1967,7 +2006,7 @@ def cmd_watch(a) -> int:
         return serve_watch(a.port, not a.no_open)
     colour = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
     paint = {"fail": "31", "held": "33", "notmet": "31", "refused": "31", "ok": "32", "met": "32", "run": "1;36", "end": "36",
-             "result": "1", "task": "1;35", "step": "2", "sub": "2"}
+             "result": "1", "task": "1;35", "step": "2", "sub": "2", "model": "34"}
 
     def show(ev: dict) -> None:
         code = paint.get(ev.get("kind"), "") if colour else ""
