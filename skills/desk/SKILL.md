@@ -58,13 +58,24 @@ Refs die whenever the screen changes: always use refs from the newest list.
 Quote refs in the shell (`"@s8f3k2p9:e12"`). A ref already names its app, so
 `click`, `type` and `scroll` take no `--app`.
 
-**Batch clicks that do not depend on each other.** When one look already
-tells you several clicks (keypad digits, a few checkboxes, several items to
-pick), pass them to a single `click`: it is much faster than one command
-each. Only batch when no click changes where the others land or whether they
-are wanted; a click that opens a menu, a dialog or a new page ends the batch.
-If the gate holds a batch, nothing was clicked: run the click it names by
-itself and batch the rest.
+**Batch steps that do not depend on each other.** When one look already
+tells you several steps, send them together. It is much faster than one
+command each, because the screen is read and the safety check runs once.
+
+```sh
+"$D" do 'type "@s8:e1" "Ada Lovelace"' 'type "@s8:e3" "ada@example.com"' \
+        'select "@s8:e4" "New Zealand"' 'click "@s8:e6" "@s8:e8"' --why "fill in the sign-up form"
+"$D" click "@s8:e39" "@s8:e40" "@s8:e20" --why "keypad: 128"     # all clicks: plain click
+```
+
+Use the refs from the one list you just read; they stay good for the whole
+batch. Only batch when no step changes where the others land or whether they
+are wanted: a step that opens a menu, a dialog or a new page must be the last
+one, and whatever follows needs a fresh look. Keep the step that submits or
+finishes (Save, Preview, Return) out of the batch so you can check the fields
+first. If the gate holds a batch, nothing was done: run the step it names by
+itself. If a step fails, the ones before it were done; look again before
+going on.
 
 To submit a form or search, prefer clicking its visible button over pressing
 Return: the gate can judge a named button better than a key press.
@@ -79,6 +90,7 @@ Return: the gate can judge a named button better than a key press.
 | `click REF` | Click an element. |
 | `click X,Y` | Click a pixel of the last screenshot (fallback, see below). |
 | `click T1 T2 T3 ...` | Several clicks from one look, refs or pixels, made in order with one safety check and one fresh look at the end. |
+| `do 'STEP' 'STEP' ...` | Several steps of any kind from one look. Each step is one quoted string written like a single command without the script name: `'type "@s8:e1" "Ada"'`, `'select "@s8:e4" "Norway"'`, `'click "@s8:e5" "@s8:e7"'`, `'press tab'`. |
 | `type REF "text"` | Type into a field. |
 | `select REF "Option"` | Choose an option in a drop-down by its name. |
 | `press COMBO [--app NAME]` | `return`, `escape`, `cmd+t`, `shift+tab` ... |
@@ -167,7 +179,7 @@ For reading only, raw `agent-desktop` is fine and more precise: `snapshot
 |---|---|---|
 | 0 | Done, or `check` met | Carry on. |
 | 1 | The action failed, the app or window was not found, or `check` not met | Read the message. `STALE_REF`: use refs from the newest list. `delivery=not_delivered`: safe to retry; anything else may have landed, so `see` before repeating. |
-| 2 | Wrong usage, bad token, stale or out-of-range pixel, or a batch the gate held | Fix the command. For a held batch, run the named click by itself. |
+| 2 | Wrong usage, bad token, stale or out-of-range pixel, or a batch the gate held | Fix the command. For a held batch, run the named step by itself. |
 | 3 | The gate wants the user's OK | Ask the user (above). |
 
 ## Limits
