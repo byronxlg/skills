@@ -301,7 +301,7 @@ class EndToEnd(unittest.TestCase):
         import contextlib
         import io
         self.app = FakeApp()
-        self.saved = {k: getattr(desk, k) for k in ("ad", "front_app", "haiku", "HOME", "STATE", "LOG", "STOP")}
+        self.saved = {k: getattr(desk, k) for k in ("ad", "front_app", "haiku", "HOME", "STATE", "LOG", "STOP", "app_installed", "LIVE")}
         home = Path(tempfile.mkdtemp(prefix="desk-e2e-"))
         desk.HOME, desk.STATE, desk.LOG, desk.STOP = home, home / "state.json", home / "log.jsonl", home / "STOP"
         desk.ad = self.app.ad
@@ -538,6 +538,88 @@ class Jev(unittest.TestCase):
             self.assertEqual(desk.jev_key(), "")
         finally:
             del os.environ["TYPESAFE_API_KEY"], os.environ["DESK_DECIDER"]
+
+
+class OneStep(unittest.TestCase):
+    """A request that is plainly one action runs without a driver; anything else does not."""
+
+    def setUp(self):
+        self.app = FakeApp()
+        self.saved = {k: getattr(desk, k) for k in ("ad", "front_app", "jev", "app_installed", "HOME", "STATE", "LIVE")}
+        home = Path(tempfile.mkdtemp(prefix="desk-one-"))
+        desk.HOME, desk.STATE, desk.LIVE = home, home / "state.json", home / "live.jsonl"
+        desk.ad = self.app.ad
+        desk.front_app = lambda: "Fake"
+        desk.app_installed = lambda name: name in ("Fake", "Safari")
+        self.asked = []
+
+        def jev(questions, text, image=None, choices=None):
+            self.asked.append(text)
+            return {"pick": self.pick}, 200
+        desk.jev = jev
+        self.pick = (desk.NONE_OF_THESE, 0.99)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(desk, k, v)
+
+    def test_exact_names_need_no_model(self):
+        self.assertEqual(desk.instant("Click the Send button in Fake.")[:2], ["click", "@f:e3"])
+        self.assertEqual(desk.instant("press Dead")[:2], ["click", "@f:e4"])
+        self.assertEqual(self.asked, [])
+
+    def test_two_elements_with_one_name_go_to_jev(self):
+        self.pick = ('button "Search"', 0.97)
+        self.assertEqual(desk.instant("click Search")[:2], ["click", "@f:e2"])
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_described_element_is_picked_by_jev_only_when_sure(self):
+        self.pick = ('button "Send"', 0.93)
+        self.assertEqual(desk.instant("hit the paper plane in Fake")[:2], ["click", "@f:e3"])
+        self.pick = ('button "Send"', 0.6)
+        self.assertIsNone(desk.instant("hit the paper plane in Fake")[0])
+        self.pick = (desk.NONE_OF_THESE, 0.99)
+        self.assertIsNone(desk.instant("click the unicorn")[0])
+
+    def test_typing_keys_and_opening(self):
+        self.pick = ('textfield "Search"', 0.99)
+        self.assertEqual(desk.instant('type "otters and voles" into the search box in Fake')[:3], ["type", "@f:e1", "otters and voles"])
+        self.assertEqual(desk.instant("press cmd+t in Safari")[:4], ["press", "cmd+t", "--app", "Safari"])
+        self.assertEqual(desk.instant("Press Return")[:2], ["press", "return"])
+        self.assertEqual(desk.instant("open Safari")[:2], ["open", "Safari"])
+
+    def test_more_than_one_step_is_left_to_the_driver(self):
+        for task in ("click Send and then close the window", "Search for otters. Open the second result.",
+                     "click Search then press return", "In Fake, work out 128 times 46 and leave the answer showing",
+                     "fill in the form", "what is on my screen", ""):
+            self.assertIsNone(desk.instant(task)[0], task)
+
+    def test_an_unknown_app_name_is_part_of_the_element(self):
+        self.pick = ('button "Send"', 0.95)
+        plan = desk.instant("click the button in Send Mode")
+        self.assertEqual(plan[:2], ["click", "@f:e3"])
+        self.assertIn("in Send Mode", self.asked[0])
+
+
+class OneStepRun(EndToEnd):
+    def test_a_one_step_request_runs_through_the_gate_without_a_driver(self):
+        desk.app_installed = lambda name: name == "Fake"
+        code, out = self.run_cmd("run", "Click the Dead button in Fake")
+        self.assertEqual(code, 0, out)
+        self.assertIn("one-step request", out)
+        self.assertIn("RESULT: done", out)
+        self.assertIn("click (real input)" if False else "click", self.app.calls)
+
+    def test_a_risky_one_step_request_still_needs_the_user(self):
+        desk.app_installed = lambda name: name == "Fake"
+        code, out = self.run_cmd("run", "Click Send in Fake")
+        self.assertEqual(code, 3, out)
+        self.assertEqual(self.app.status, "Idle")
+        self.assertIn("RESULT: needs_confirmation", out)
+        token = out.split("--confirm ")[-1].split()[0]
+        code, out = self.run_cmd("click", "@f:e3", "--why", "Click Send in Fake", "--confirm", token)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.app.status, "Sent")
 
 
 if __name__ == "__main__":
