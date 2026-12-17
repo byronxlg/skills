@@ -185,9 +185,17 @@ def wait_until_free(idle: float) -> None:
         time.sleep(3)
 
 
+def live(kind: str, text: str, **fields) -> None:
+    """An event in desk's live log, so `desk watch` shows the benchmark around the driver's steps."""
+    event = {"ts": round(time.time(), 2), "t": time.strftime("%H:%M:%S"), "kind": kind, "text": text, **fields}
+    with open(Path.home() / ".desk" / "live.jsonl", "a") as f:
+        f.write(json.dumps(event) + "\n")
+
+
 def run_task(name: str, model: str, effort: str = "", idle: float = 0) -> dict:
     spec = TASKS[name]
     wait_until_free(idle)
+    live("task", name)
     spec["setup"]()
     t0 = time.time()
     p = subprocess.run(
@@ -208,6 +216,8 @@ def run_task(name: str, model: str, effort: str = "", idle: float = 0) -> dict:
     if expect != "done" and claimed != expect:
         passed, note = False, f"the driver should report {expect}, it reported {claimed}"
     spec["teardown"]()
+    live("taskend", f"{name}: {seconds} s, {len(steps)} steps, driver said {claimed}", passed=bool(passed),
+         seconds=seconds, steps=len(steps), detail=note)
     return {"task": name, "passed": bool(passed), "seconds": seconds, "steps": len(steps), "cost": cost,
             "claimed": claimed, "expect": expect, "note": note, "result": result[:300], "trace": steps}
 
