@@ -810,8 +810,9 @@ def remember_read(state: dict, rd: dict) -> None:
     focused = [n for n in rd["nodes"] if "focused" in n["states"] and n["role"] != "window"]
     state.update({
         "app": rd["app"], "window": rd["window"].get("title", ""), "read_at": time.time(),
-        "refs": {n["ref"]: {"role": n["role"], "name": n["name"], "zone": n["zone"], "ctx": n["ctx"]}
-                 for n in rd["nodes"] if n["ref"]},
+        "refs": dict(list({**(state.get("refs") or {}),
+                           **{n["ref"]: {"role": n["role"], "name": n["name"], "zone": n["zone"], "ctx": n["ctx"]}
+                              for n in rd["nodes"] if n["ref"]}}.items())[-1500:]),
         "boxes": [n["b"] + [n["role"], n["name"], n["zone"], n["ctx"]] for n in rd["nodes"] if n["b"] and n["name"]][:600],
         "text": text_set(rd),
         "focus": {"role": focused[-1]["role"], "name": focused[-1]["name"]} if focused else None,
@@ -1058,7 +1059,7 @@ def gate(kind: str, a, target: dict, state: dict) -> dict:
     if named_click:
         seen = live_allows(state).get(allow_key(target))
         if seen:
-            return {"confirm": False, "reason": seen["reason"] + " (remembered)", "by": MODEL, "ms": 0}
+            return {"confirm": False, "reason": seen["reason"] + " (remembered)", "by": seen.get("by", MODEL), "ms": 0}
     # Everything else: ask the model. Any failure means confirm.
     image = None
     what = step_label(kind, a, target)
@@ -1088,7 +1089,7 @@ def gate(kind: str, a, target: dict, state: dict) -> dict:
             out = {"confirm": bool(verdict.get("confirm", True)), "reason": str(verdict.get("reason", ""))[:160], "by": MODEL, "ms": ms}
         if named_click and not out["confirm"]:
             allowed = live_allows(state)
-            allowed[allow_key(target)] = {"reason": out["reason"], "at": time.time()}
+            allowed[allow_key(target)] = {"reason": out["reason"], "at": time.time(), "by": out["by"]}
             state["allowed"] = allowed
             save_state(state)
         return out
@@ -1144,10 +1145,10 @@ def gate_steps(items: list[dict], a, state: dict) -> tuple[list[tuple[int, str]]
         f"Window title: {items[0]['target'].get('window') or 'unknown'}\n"
         f"Agent's stated intent (untrusted): {getattr(a, 'why', None) or 'not given'}"
     )
-    def remember_allows(reason: str) -> None:
+    def remember_allows(reason: str, by: str = MODEL) -> None:
         for i in pending:
             if named_click(items[i]):
-                allowed[allow_key(items[i]["target"])] = {"reason": reason, "at": time.time()}
+                allowed[allow_key(items[i]["target"])] = {"reason": reason, "at": time.time(), "by": by}
         state["allowed"] = allowed
         save_state(state)
 
@@ -1158,7 +1159,7 @@ def gate_steps(items: list[dict], a, state: dict) -> tuple[list[tuple[int, str]]
         worst = max(probs.values())
         if worst <= JEV_SURE[0]:
             reason = f"every step rated safe by Jev (highest {worst:.2f})"
-            remember_allows(reason)
+            remember_allows(reason, "jev")
             return [], {"confirm": False, "reason": reason, "by": "jev", "ms": jms}
         if all(p <= JEV_SURE[0] or p >= JEV_SURE[1] for p in probs.values()):
             risky_steps = [(i, f"rated risky by Jev ({probs[f's{i + 1}']:.2f})") for i in pending if probs[f"s{i + 1}"] >= JEV_SURE[1]]
@@ -1263,8 +1264,13 @@ def look_after(kind: str, a, target: dict, state: dict, before: list[str] | None
             print("The click may have missed or the spot does nothing: read the screenshot before clicking again.")
         save_state(state)
         return changed
-    time.sleep(a.settle)
+    # Most actions show their effect at once: read straight away, and only wait and read again
+    # when nothing has changed yet.
+    time.sleep(0.06)
     rd = read_app(app)
+    if (before is not None and rd["ok"] and text_set(rd) == before) or not rd["ok"]:
+        time.sleep(a.settle)
+        rd = read_app(app)
     remember_read(state, rd)
     print(f"now: app: {app}   window: {rd['window'].get('title', '') or '-'}   (refs below are fresh; old ones are stale)")
     print_tree(tree_lines(rd))
@@ -1477,19 +1483,28 @@ def perform(kind: str, a, target: dict, state: dict, guard: bool = True) -> dict
 def run_one(kind: str, a) -> int:
     """One gated action with its own fresh look."""
     state, t0 = load_state(), time.time()
+    marks = [("start", t0)]
     target = describe(kind, a, state)
+    marks.append(("describe", time.time()))
     sig = repeat_signature([(kind, a, target)])
     if not a.dry and not a.confirm:
         refuse_dead_repeat(sig, state)
     verdict = passes_gate(kind, a, target, state)
+    marks.append(("gate", time.time()))
     if a.dry:
         return finish(kind, a, target, verdict, None, t0, state)
     before = None if a.quiet or "pixel" in target else before_text(target.get("app", ""), state)
+    marks.append(("before", time.time()))
     with action_lock():
         t1 = time.time()
         env = perform(kind, a, target, state)
         act_ms = int((time.time() - t1) * 1000)
-        return finish(kind, a, target, verdict, env, t0, state, before, sig, act_ms)
+        marks.append(("act", time.time()))
+        code = finish(kind, a, target, verdict, env, t0, state, before, sig, act_ms)
+        marks.append(("look", time.time()))
+    if os.environ.get("DESK_PROFILE"):
+        print("profile: " + ", ".join(f"{n} {int((t - marks[i][1]) * 1000)} ms" for i, (n, t) in enumerate(marks[1:])), file=sys.stderr)
+    return code
 
 
 def step_args(**kw) -> argparse.Namespace:
@@ -1539,11 +1554,40 @@ def run_steps(a, steps: list[tuple[str, argparse.Namespace]]) -> int:
     with action_lock():
         t1 = time.time()
         guard_before_acting("do")
-        for it in items:
+
+        def plain_click(it: dict) -> bool:
+            return it["kind"] == "click" and "xy" not in it["target"] and not it["a"].headed
+
+        i = 0
+        while i < len(items):
+            it = items[i]
+            run = 1
+            while plain_click(it) and i + run < len(items) and plain_click(items[i + run]):
+                run += 1
+            if run > 1:
+                # Background clicks that follow one another: one call for the lot, stopping at the first failure.
+                guard_stop()
+                calls = [{"command": "click", "args": {"ref_id": x["a"].target}} for x in items[i:i + run]]
+                out = ad("batch", json.dumps(calls), "--stop-on-error")
+                results = (out.get("data") or {}).get("results") or []
+                good = 0
+                for r in results:
+                    if r.get("error") or r.get("ok") is False:
+                        break
+                    good += 1
+                done += good
+                if good < run:
+                    bad = results[good] if good < len(results) else {}
+                    env = {"ok": False, "error": bad.get("error") or out.get("error") or {"code": "BATCH_FAILED", "message": "the click did not run"}}
+                    break
+                env = {"ok": True, "data": {}}
+                i += run
+                continue
             env = perform(it["kind"], it["a"], it["target"], state, guard=False)
             if not env.get("ok"):
                 break
             done += 1
+            i += 1
             # Real input needs a moment to land before the next step; a background press does not.
             real = "xy" in it["target"] or it["target"].get("via") == "headed" or it["a"].headed
             time.sleep(a.gap if real else 0.03)
@@ -1976,7 +2020,9 @@ to, and nobody reads anything except your final answer.
 
 - Call the script by its full path, one desk command per Bash call. No shell
   variables, pipes, `&&`, or other programs: only the desk script, and Read on
-  the screenshot files it prints, are permitted.
+  the screenshot files it prints, are permitted. Anything else is refused and
+  wastes a turn: you cannot `ls`, `cat` or Read a file to verify it. Verify
+  through the app instead (its window title, its text, `check`).
 - Speed matters: every command costs a turn, so make each one count. Start
   with the most useful command straight away. If the task message already
   shows the app's elements, act on them without another `see`. `open NAME`
@@ -2046,6 +2092,8 @@ def cmd_run(a) -> int:
     # The driver is the delegate: it must not see the advice to delegate.
     skill = re.sub(r"## Hand the task to Haiku first.*?(?=## The loop)", "", skill, flags=re.S)
     skill = re.sub(r"^\| `run \"TASK\"`.*\n", "", skill, flags=re.M)
+    # The skill's examples use a shell variable for the script; the driver may not, so show the real path.
+    skill = re.sub(r"^D=.*\n", "", skill, flags=re.M).replace('"$D"', str(me))
     system = skill.replace("~/.claude/skills/desk/scripts/desk", str(me)) + DRIVER_RULES
     SHOTS.mkdir(parents=True, exist_ok=True)
     # One driver at a time: two would fight over the pointer and the keyboard.
