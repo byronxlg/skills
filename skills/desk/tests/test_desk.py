@@ -404,6 +404,28 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(self.app.field, "")
 
+    def test_the_driver_starts_with_the_front_app_when_the_task_is_about_it(self):
+        ctx = desk.driver_context("In Fake, search for otters")
+        self.assertIn("app in front is Fake", ctx)
+        self.assertIn('@f:e1 textfield "Search"', ctx)
+        ctx = desk.driver_context("In Notes, add a line")
+        self.assertIn("app in front is Fake", ctx)
+        self.assertNotIn("@f:e1", ctx)      # another app's elements would only mislead
+        desk.front_app = lambda: "SecurityAgent"
+        self.assertEqual(desk.driver_context("In Fake, search"), "")
+
+    def test_windows_are_listed_per_app(self):
+        self.app.calls.clear()
+        seen = []
+        real = desk.ad
+        desk.ad = lambda *a, **k: (seen.append(a), {"ok": True, "data": []})[1]
+        try:
+            desk._WINDOWS.clear()
+            desk.windows("Safari"); desk.windows("Safari"); desk.windows("Notes")
+        finally:
+            desk.ad = real
+        self.assertEqual(seen, [("list-windows", "--app", "Safari"), ("list-windows", "--app", "Notes")])
+
     def test_dry_run_sends_nothing(self):
         self.run_cmd("see", "--app", "Fake", "--no-shot")
         code, out = self.run_cmd("click", "@f:e2", "--dry")
@@ -493,19 +515,20 @@ class Jev(unittest.TestCase):
     def test_malformed_replies_are_never_guessed_from(self):
         import io
         import json as j
+        import urllib.request
         desk.jev = self.saved["jev"]
         os.environ["TYPESAFE_API_KEY"] = "test-key"
-        real = desk.urllib.request.urlopen
+        real = urllib.request.urlopen
         try:
             for bad in ({"answers": {"confirm": {"noul": "0.1"}}}, {"answers": {"confirm": {"noul": 7}}}, {"answers": {}}, {"oops": 1},
                         {"answers": {"confirm": {"noul": True}}}):
-                desk.urllib.request.urlopen = lambda req, timeout=0, b=bad: io.BytesIO(j.dumps(b).encode())
+                urllib.request.urlopen = lambda req, timeout=0, b=bad: io.BytesIO(j.dumps(b).encode())
                 with self.assertRaises(desk.Fail):
                     desk.jev({"confirm": "q"}, "text")
-            desk.urllib.request.urlopen = lambda req, timeout=0: io.BytesIO(j.dumps({"answers": {"confirm": {"type": "noul", "noul": 0.25}}}).encode())
+            urllib.request.urlopen = lambda req, timeout=0: io.BytesIO(j.dumps({"answers": {"confirm": {"type": "noul", "noul": 0.25}}}).encode())
             self.assertEqual(desk.jev({"confirm": "q"}, "text")[0], {"confirm": 0.25})
         finally:
-            desk.urllib.request.urlopen = real
+            urllib.request.urlopen = real
             del os.environ["TYPESAFE_API_KEY"]
 
     def test_haiku_only_when_asked(self):

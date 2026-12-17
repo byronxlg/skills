@@ -207,7 +207,7 @@ def run_task(name: str, model: str, effort: str = "", idle: float = 0) -> dict:
     lines = p.stdout.strip().splitlines()
     steps = [ln for ln in lines if ln.startswith("[")]
     result = next((ln for ln in lines if ln.startswith("RESULT:")), "RESULT: none")
-    stats = lines[-1] if lines and lines[-1].startswith("driver:") else ""
+    stats = next((ln for ln in reversed(lines) if ln.startswith("driver:")), "")
     cost = float(stats.rsplit("$", 1)[1]) if "$" in stats else None
     claimed = result.split(" - ")[0].replace("RESULT: ", "")
     time.sleep(1)
