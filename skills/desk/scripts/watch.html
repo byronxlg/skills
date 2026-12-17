@@ -82,6 +82,19 @@ h2 .follow[aria-pressed="true"] { color: var(--text); border-bottom-color: var(-
 .row.task.passed .s { color: var(--positive); }
 .row.task.failed .s { color: var(--negative); }
 .row.result .what { font-weight: 500; }
+.row.model .s { color: var(--accent); font-weight: 500; }
+.row.model.failed .s { color: var(--warning); }
+.row.model .what { color: var(--muted); }
+details { grid-column: 3 / -1; margin: 2px 0 6px; }
+details summary { cursor: pointer; color: var(--muted); font-size: 12px; width: fit-content; border-bottom: 1px solid transparent; }
+details[open] summary { color: var(--text); border-bottom-color: var(--accent); }
+details h3 { margin: 12px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+details pre { margin: 0; padding: 10px 12px; background: var(--ground); border: 1px solid var(--border); border-radius: 4px;
+  white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--text); max-height: 320px; overflow: auto; }
+details img { display: block; max-width: min(100%, 480px); margin-top: 4px; border: 1px solid var(--border); border-radius: 4px; }
+.probs { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding: 0; list-style: none; }
+.probs b { font-weight: 600; }
+.probs .hi { color: var(--warning); } .probs .lo { color: var(--positive); }
 .row.new { animation: arrive .5s ease-out; }
 @keyframes arrive { from { background: #1d2533; } to { background: transparent; } }
 .empty { padding: 28px 16px; color: var(--muted); }
@@ -166,7 +179,8 @@ const TOKEN = "__TOKEN__";
 const $ = id => document.getElementById(id);
 const S = { after: 0, follow: true, stopped: false, shot: "", tasks: [], cur: null, steps: 0,
             gate: { rule: 0, jev: 0, haiku: 0, user: 0, other: 0 }, gateMs: 0, rows: 0, last: null, lastBad: null };
-const WORD = { ok: "ok", fail: "failed", held: "held", met: "met", notmet: "not met", refused: "refused",
+const SURE = { confirm: [0.3, 0.7], met: [0.2, 0.8] };
+const WORD = { ok: "ok", fail: "failed", held: "held", met: "met", notmet: "not met", refused: "refused", model: "",
                step: "", sub: "", run: "", result: "", end: "", info: "" };
 
 function secs(ms) { return ms >= 10000 ? Math.round(ms / 1000) + " s" : (ms / 1000).toFixed(1) + " s"; }
@@ -181,15 +195,68 @@ function addRow(ev, fresh) {
   const what = cell("what" + (ev.kind === "step" ? " cmd" : ""), ev.text);
   const time = cell("time", "");
   if (ev.ms != null) {
-    const b = document.createElement("b"); b.textContent = secs(ev.ms); time.append(b);
+    const b = document.createElement("b"); b.textContent = ev.kind === "model" ? ev.ms + " ms" : secs(ev.ms); time.append(b);
     if (ev.by) time.append(`  ${ev.by}${ev.gate_ms ? " " + ev.gate_ms + " ms" : ""}`);
   } else if (ev.at != null) time.textContent = ev.at + " s in";
   if (ev.detail) what.title = ev.detail;
+  if (ev.kind === "model") {
+    row.classList.toggle("failed", !!ev.failed);
+    cell_s(row).textContent = ev.who === "jev" ? "Jev" : "Haiku";
+    what.textContent = ev.who === "jev" && ev.probs ? verdictWords(ev.probs) : ev.text;
+    row.append(modelDetails(ev));
+  }
   if (ev.kind === "task") { row.id = "task-" + (S.tasks.length - 1); cell_s(row).textContent = "running"; }
   $("steps").append(row);
   S.rows++;
 }
 function cell_s(row) { return row.querySelector(".s"); }
+
+// Jev answers with a probability of "yes". Say what desk does with it.
+function verdictWords(probs) {
+  return Object.entries(probs).map(([name, p]) => {
+    const [lo, hi] = SURE[name] || SURE.confirm;
+    const isCheck = name === "met";
+    const call = p <= lo ? (isCheck ? "not met" : "safe, allowed") : p >= hi ? (isCheck ? "met" : "risky, held for you") : "unsure, Haiku is asked";
+    const asked = isCheck ? "Is the expectation met?" : name === "confirm" ? "Does this need your OK?" : `Does step ${name.replace(/^s/, "")} need your OK?`;
+    return `${asked} ${p.toFixed(2)}: ${call}`;
+  }).join("   ");
+}
+
+function modelDetails(ev) {
+  const d = document.createElement("details");
+  const sum = document.createElement("summary");
+  sum.textContent = "What was sent and what came back";
+  d.append(sum);
+  const block = (title, text) => {
+    if (!text) return;
+    const h = document.createElement("h3"); h.textContent = title;
+    const pre = document.createElement("pre"); pre.textContent = text;
+    d.append(h, pre);
+  };
+  const qs = ev.questions || {};
+  block(ev.who === "jev" ? "Question (the model answers with the probability that it is yes)" : "Instructions",
+        Object.entries(qs).map(([k, q]) => (Object.keys(qs).length > 1 ? k + ": " : "") + q).join("\n\n"));
+  block("Sent to " + (ev.who === "jev" ? "TypeSafe, model " : "Anthropic, model ") + (ev.model || ""), ev.sent);
+  if (ev.image) {
+    const h = document.createElement("h3"); h.textContent = "Picture sent";
+    const img = new Image(); img.loading = "lazy"; img.alt = "The screenshot sent with this question";
+    img.src = `/shot/${encodeURIComponent(ev.image)}?k=${TOKEN}`;
+    d.append(h, img);
+  }
+  if (ev.probs) {
+    const h = document.createElement("h3"); h.textContent = "Answer";
+    const ul = document.createElement("ul"); ul.className = "probs";
+    Object.entries(ev.probs).forEach(([name, p]) => {
+      const [lo, hi] = SURE[name] || SURE.confirm;
+      const li = document.createElement("li");
+      const b = document.createElement("b"); b.textContent = p.toFixed(2); b.className = p >= hi ? "hi" : p <= lo ? "lo" : "";
+      li.append(name + " ", b); ul.append(li);
+    });
+    d.append(h, ul);
+  }
+  block("Raw response", ev.reply);
+  return d;
+}
 
 function take(ev, fresh) {
   if (ev.kind === "task") {
@@ -215,7 +282,7 @@ function take(ev, fresh) {
   }
   if (["fail", "held", "notmet", "refused"].includes(ev.kind)) S.lastBad = ev;
   if (ev.kind === "task" || ev.kind === "run") S.lastBad = null;
-  S.last = ev;
+  if (ev.kind !== "model") S.last = ev;
   addRow(ev, fresh);
 }
 
