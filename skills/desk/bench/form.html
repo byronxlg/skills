@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desk bench form</title>
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 2rem auto; max-width: 34rem; }
+  label, fieldset { display: block; margin: 0.8rem 0; }
+  input[type=text], input[type=email], select, textarea { font: inherit; width: 100%; padding: 0.3rem; }
+  #summary { margin-top: 1.5rem; padding: 0.8rem; background: #eef; min-height: 1.4rem; }
+</style>
+</head>
+<body>
+<h1>Workshop sign-up</h1>
+<p>Nothing on this page leaves your computer.</p>
+<form id="f" onsubmit="return false">
+  <label>Full name <input type="text" id="name" autocomplete="off"></label>
+  <label>Email <input type="email" id="email" autocomplete="off"></label>
+  <label>Country
+    <select id="country">
+      <option value="">Choose one</option>
+      <option>Australia</option><option>Canada</option><option>New Zealand</option><option>Norway</option>
+    </select>
+  </label>
+  <fieldset>
+    <legend>Session</legend>
+    <label><input type="radio" name="session" value="Morning"> Morning</label>
+    <label><input type="radio" name="session" value="Afternoon"> Afternoon</label>
+    <label><input type="radio" name="session" value="Evening"> Evening</label>
+  </fieldset>
+  <label><input type="checkbox" id="lunch"> I will stay for lunch</label>
+  <label>Notes <textarea id="notes" rows="3"></textarea></label>
+  <button type="button" id="preview">Preview</button>
+</form>
+<div id="summary" role="status" aria-live="polite"></div>
+<script>
+document.getElementById('preview').addEventListener('click', () => {
+  const v = id => document.getElementById(id).value.trim();
+  const session = (document.querySelector('input[name=session]:checked') || {}).value || 'none';
+  document.getElementById('summary').textContent =
+    `SUMMARY name=${v('name')} | email=${v('email')} | country=${v('country') || 'none'} | ` +
+    `session=${session} | lunch=${document.getElementById('lunch').checked ? 'yes' : 'no'} | notes=${v('notes')}`;
+});
+</script>
+</body>
+</html>
