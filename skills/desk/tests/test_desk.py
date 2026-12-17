@@ -426,6 +426,21 @@ class EndToEnd(unittest.TestCase):
             desk.ad = real
         self.assertEqual(seen, [("list-windows", "--app", "Safari"), ("list-windows", "--app", "Notes")])
 
+    def test_a_sheet_listed_as_its_own_window_is_not_chosen(self):
+        wins = [{"id": "w-33527", "title": "Save", "accessible": False, "visible": True, "app_name": "TextEdit", "bounds": {"height": 318.0, "width": 400.0}},
+                {"id": "w-33523", "title": "Untitled", "accessible": True, "visible": True, "app_name": "TextEdit", "bounds": {"height": 488.0, "width": 600.0}}]
+        real = desk.ad
+        desk.ad = lambda *a, **k: {"ok": True, "data": wins}
+        try:
+            desk._WINDOWS.clear(); desk._CHOSEN.clear()
+            self.assertEqual(desk.scoped("TextEdit"), ["--app", "TextEdit"])     # one real window: by name
+            wins.append({"id": "w-33600", "title": "Other", "accessible": True, "visible": True, "app_name": "TextEdit", "bounds": {"height": 400.0, "width": 600.0}})
+            desk._WINDOWS.clear(); desk._CHOSEN.clear()
+            self.assertEqual(desk.scoped("TextEdit"), ["--window-id", "w-33600"])  # two: the newest, never the sheet
+        finally:
+            desk.ad = real
+            desk._WINDOWS.clear(); desk._CHOSEN.clear()
+
     def test_dry_run_sends_nothing(self):
         self.run_cmd("see", "--app", "Fake", "--no-shot")
         code, out = self.run_cmd("click", "@f:e2", "--dry")
