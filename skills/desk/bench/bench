@@ -227,7 +227,8 @@ def run_task(name: str, model: str, effort: str = "", idle: float = 0) -> dict:
     live("taskend", f"{name}: {seconds} s, {len(steps)} steps, driver said {claimed}", passed=bool(passed),
          seconds=seconds, steps=len(steps), detail=note)
     return {"task": name, "passed": bool(passed), "seconds": seconds, "steps": len(steps), "cost": cost,
-            "claimed": claimed, "expect": expect, "note": note, "result": result[:300], "trace": steps}
+            "claimed": claimed, "expect": expect, "note": note, "result": result[:300], "trace": steps,
+            "stats": stats, "time": next((ln for ln in reversed(lines) if ln.startswith("time:")), "")}
 
 
 def main() -> None:

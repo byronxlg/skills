@@ -29,8 +29,9 @@ picked by Jev when the wording differs, and the action goes through the same
 safety gate. That takes two or three seconds. Anything longer, or anything
 desk is not sure about, goes to the driver.
 
-`run` starts a headless Haiku that works through this same script, prints each
-step as it goes, and ends with one line: `RESULT: done`, `RESULT: failed` or
+`run` starts a headless Haiku whose only tool is this script (it has no shell
+and reads no files; a pixel click or zoom hands it the new screenshot with the
+result), prints each step as it goes, and ends with one line: `RESULT: done`, `RESULT: failed` or
 `RESULT: needs_confirmation`, with exit code 0, 1 or 3. Give it the whole
 request in plain words, including which app and what "done" looks like.
 
@@ -38,7 +39,7 @@ request in plain words, including which app and what "done" looks like.
   (`see`, `check`) before telling the user.
 - **needs_confirmation:** the driver stopped at the safety gate and cannot
   confirm. Ask the user as described under "The safety gate", then run the
-  printed command with `--confirm` yourself, and `run` again for what is left.
+  printed command (through `"$D"`) with `--confirm` yourself, and `run` again for what is left.
 - **failed:** read the steps it printed, then finish the task yourself with
   the loop below, starting from `see`. Do not just run it again unchanged.
 
@@ -300,7 +301,7 @@ for key presses, pixel clicks and checks, a screenshot to TypeSafe. Without a
 key, or with `DESK_DECIDER=haiku`, everything stays with Haiku. `desk doctor`
 says which is in use.
 
-Environment: `DESK_MODEL` (default `haiku`), `DESK_DRIVER_MODEL`, `DESK_DECIDER`,
+Environment: `DESK_MODEL` (default `haiku`), `DESK_DRIVER_MODEL`, `DESK_DRIVER_TOOLS` (`shell` gives the driver the old shell path), `DESK_DECIDER`,
 `DESK_DRIVER_EFFORT`, `DESK_DRY=1`, `DESK_BACKGROUND=1`, `DESK_HOME` (default
 `~/.desk`).
 
