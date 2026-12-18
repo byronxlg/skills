@@ -637,5 +637,39 @@ class OneStepRun(EndToEnd):
         self.assertEqual(self.app.status, "Sent")
 
 
+class DriverTool(unittest.TestCase):
+    def test_only_desk_commands_run(self):
+        for command in ("run 'do something'", "hook", "watch --html", "mcp", "; rm -rf /", "", "stop"):
+            out = desk.tool_call(command, False)
+            self.assertIn("a driver can run only", out[0]["text"], command)
+            self.assertEqual(len(out), 1)
+
+    def test_an_unreadable_command_is_refused(self):
+        self.assertIn("could not read", desk.tool_call('click "unclosed', False)[0]["text"])
+
+    def test_the_server_lists_one_tool_and_answers_in_order(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        asks = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "desk", "arguments": {"command": "hook"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/list"}]
+        old, buf = sys.stdin, io.StringIO()
+        sys.stdin = io.StringIO("".join(json.dumps(a) + "\n" for a in asks))
+        try:
+            with redirect_stdout(buf):
+                desk.cmd_mcp(None)
+        finally:
+            sys.stdin = old
+        replies = [json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2, 3, 4])
+        self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["desk"])
+        self.assertIn("a driver can run only", replies[2]["result"]["content"][0]["text"])
+        self.assertIn("error", replies[3])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,7 @@ TEXT_MAX = 300  # longest element name or value printed in full
 THUMB = (96, 60)  # screenshots are compared as gray thumbnails of this size
 SETTLE_MAX_S = 1.5  # longest wait for the screen to stop changing after a pixel action
 USER_IDLE_S = 1.0  # real mouse or keyboard use more recent than this pauses physical input
+PIXEL_RUN = 6  # real clicks sent in one call before checking again that the user has not taken over
 USER_WAIT_S = 8.0  # how long physical input waits for the user to stop before giving up
 NOTE_LINES, NOTE_CHARS = 8, 200
 CONFIG = HOME / "config.json"
@@ -259,12 +260,15 @@ def live_line(ev: dict) -> str:
 def ad(*args: str, headed: bool = False, stdin: str | None = None, timeout: int = 60) -> dict:
     """Run agent-desktop and return its JSON envelope."""
     cmd = [AD] + (["--headed"] if headed else []) + list(args)
+    t0 = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, input=stdin, timeout=timeout)
     except FileNotFoundError:
         raise Fail("agent-desktop is not installed (npm install -g agent-desktop)", 2)
     except subprocess.TimeoutExpired:
         raise Fail(f"agent-desktop {args[0]} timed out after {timeout} s")
+    if os.environ.get("DESK_TIMING"):
+        print(f"  timing: {int((time.time() - t0) * 1000):5d} ms  agent-desktop {' '.join(cmd[1:4])[:70]}", file=sys.stderr)
     try:
         return json.loads(p.stdout)
     except ValueError:
@@ -1475,6 +1479,12 @@ def perform(kind: str, a, target: dict, state: dict, guard: bool = True) -> dict
     if kind == "type":
         if a.headed:
             return physical("type", a.target, "--stdin", stdin=a.text)
+        # A window whose fields ignored background text a moment ago gets real keystrokes straight away.
+        where = f"{target.get('app', '')}|{target.get('window', '')}"
+        needs_real = state.setdefault("real_typing", {})
+        if not a.background and time.time() - needs_real.get(where, 0) < ALLOW_TTL_S:
+            target["via"] = "headed"
+            return physical("type", a.target, "--stdin", stdin=a.text)
         env = ad("type", a.target, "--stdin", stdin=a.text)
         how = undelivered(env)
         if how == "not_delivered":
@@ -1493,6 +1503,8 @@ def perform(kind: str, a, target: dict, state: dict, guard: bool = True) -> dict
             if current is not None and a.text not in current:
                 env = physical("type", a.target, "--stdin", stdin=a.text)
                 target["via"] = "headed"
+                if env.get("ok"):
+                    needs_real[where] = time.time()
         return env
 
     if kind == "select":
@@ -1651,6 +1663,40 @@ def run_steps(a, steps: list[tuple[str, argparse.Namespace]]) -> int:
                 break
             done += 1
             i += 1
+            more = 0
+            while "xy" in it["target"] and i + more < len(items) and items[i + more]["kind"] == "click" and "xy" in items[i + more]["target"]:
+                more += 1
+            if more:
+                # Pixel clicks that follow one: the window is in front now, so the rest go in short
+                # runs of one call each, checking between runs that the user has not taken over.
+                time.sleep(a.gap)
+                failed = False
+                for start in range(i, i + more, PIXEL_RUN):
+                    chunk = items[start:min(start + PIXEL_RUN, i + more)]
+                    guard_before_acting("click")
+                    wait_for_user_idle()
+                    calls = [{"command": "mouse-click", "args": {"xy": f"{x['target']['xy'][0]},{x['target']['xy'][1]}"}} for x in chunk]
+                    try:
+                        out = ad("batch", json.dumps(calls), "--stop-on-error", headed=True)
+                    finally:
+                        (HOME / "last-input").touch()
+                    results = (out.get("data") or {}).get("results") or []
+                    good = 0
+                    for r in results:
+                        if r.get("error") or r.get("ok") is False:
+                            break
+                        good += 1
+                    done += good
+                    if good < len(chunk):
+                        bad = results[good] if good < len(results) else {}
+                        env = {"ok": False, "error": bad.get("error") or out.get("error") or {"code": "BATCH_FAILED", "message": "the click did not run"}}
+                        failed = True
+                        break
+                    time.sleep(0.05)
+                if failed:
+                    break
+                i += more
+                continue
             # Real input needs a moment to land before the next step; a background press does not.
             real = "xy" in it["target"] or it["target"].get("via") == "headed" or it["a"].headed
             time.sleep(a.gap if real else 0.03)
@@ -2114,6 +2160,21 @@ to, and nobody reads anything except your final answer.
   action and the --confirm line it printed in the summary), otherwise
   "failed" with what blocked you.
 """
+DRIVER_TOOL_RULES = """
+## You are the driver
+
+You are running headless as the driver for one task. There is no user to talk
+to, and nobody reads anything except your final answer.
+
+- Your only tool is `desk`: give it one desk command, without the script name
+  (`see --app Notes`, `click "@s8f3k2p9:e12" --why "..."`). You cannot run
+  anything else or read files. Verify through the app (its window title, its
+  text, `check`).
+- Pictures come to you: a pixel click and `see --zoom` return the new
+  screenshot with their text. For any other command, set `look` to true when
+  you need to see the screen, and leave it out when the element list is
+  enough (a picture costs time).
+"""
 RESULT_SCHEMA = json.dumps({
     "type": "object",
     "properties": {
@@ -2311,6 +2372,12 @@ def cmd_run(a) -> int:
     # The skill's examples use a shell variable for the script; the driver may not, so show the real path.
     skill = re.sub(r"^D=.*\n", "", skill, flags=re.M).replace('"$D"', str(me))
     system = skill.replace("~/.claude/skills/desk/scripts/desk", str(me)) + DRIVER_RULES
+    by_tool = a.tools == "desk"
+    if by_tool:
+        # The driver calls the script as a tool: commands lose the path, and screenshots come back with the result.
+        head, rest = DRIVER_RULES.split("- Speed matters", 1)
+        system = (system.split(DRIVER_RULES)[0].replace(f'"{me}" ', "").replace(f"{me} ", "")
+                  + DRIVER_TOOL_RULES + "- Speed matters" + rest.replace("Read the screenshot", "look at the screenshot"))
     SHOTS.mkdir(parents=True, exist_ok=True)
     # One driver at a time: two would fight over the pointer and the keyboard.
     lock = open(HOME / "driver.lock", "w")
@@ -2324,9 +2391,12 @@ def cmd_run(a) -> int:
         "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
         "--setting-sources", "", "--system-prompt", system,
         "--output-format", "stream-json", "--verbose", "--json-schema", RESULT_SCHEMA,
-        "--tools", "Bash", "Read",
-        "--allowedTools", f"Bash({me}:*)", f"Read(/{SHOTS.resolve()}/**)",
     ]
+    if by_tool:
+        server = {"mcpServers": {"desk": {"command": sys.executable, "args": [str(me), "mcp"]}}}
+        cmd += ["--mcp-config", json.dumps(server), "--tools", "", "--allowedTools", "mcp__desk__desk"]
+    else:
+        cmd += ["--tools", "Bash", "Read", "--allowedTools", f"Bash({me}:*)", f"Read(/{SHOTS.resolve()}/**)"]
     jev_key()  # fetched once here, so every command the driver runs inherits it
     live("run", a.task[:300], model=a.model)
     env = dict(os.environ, DESK_DRIVER="1")
@@ -2413,6 +2483,84 @@ def cmd_run(a) -> int:
     live("result", (m.group(0) if m else "RESULT: failed - no result").strip()[:500])
     live("end", f"{steps} steps, {seconds} s" + (f", ${cost:.3f}" if cost else ""), seconds=seconds, steps=steps)
     return {"done": 0, "needs_confirmation": 3}.get(outcome, 1)
+
+
+# ---------------------------------------------------------------- the driver's tool
+DRIVER_COMMANDS = {"see", "click", "type", "select", "press", "scroll", "open", "do", "check", "ask", "wait", "note", "log"}
+PICTURE_LINE = re.compile(r"^(?:zoomed screenshot|screenshot after the click|screenshot): (\S+\.(?:jpg|png))", re.M)
+TOOL_SPEC = {
+    "name": "desk",
+    "description": ("Run one desk command and get what it printed. Give the command without the script name, "
+                    "for example: see --app Notes. After a pixel click or a zoom the new screenshot comes back "
+                    "with the text; set look to get the screenshot with any other command."),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "the desk command and its arguments, quoted as in a shell"},
+            "look": {"type": "boolean", "description": "also return the screenshot this command took (or a fresh one)"},
+        },
+        "required": ["command"],
+    },
+}
+
+
+def tool_call(command: str, look: bool) -> list[dict]:
+    """One desk command for the driver: run as its own process, so every gate and log applies
+    unchanged, with the picture attached when the driver is working from pictures."""
+    me = str(Path(__file__).resolve())
+    try:
+        args = shlex.split(command)
+    except ValueError as e:
+        return [{"type": "text", "text": f"desk: could not read that command ({e}). (exit 2)"}]
+    if args and (args[0] == "desk" or args[0].endswith("/desk")):
+        args = args[1:]
+    if not args or args[0] not in DRIVER_COMMANDS:
+        return [{"type": "text", "text": "desk: a driver can run only: " + ", ".join(sorted(DRIVER_COMMANDS)) + ". (exit 2)"}]
+    try:
+        r = subprocess.run([sys.executable, me, *args], capture_output=True, text=True, timeout=180,
+                           env=dict(os.environ, DESK_DRIVER="1"), stdin=subprocess.DEVNULL)
+        text, code = (r.stdout + r.stderr).strip(), r.returncode
+    except subprocess.TimeoutExpired:
+        text, code = "desk: that command did not finish within 180 s", 1
+    out = [{"type": "text", "text": f"{text}\n(exit {code})"}]
+    shots = PICTURE_LINE.findall(text)
+    plain_see = args[0] == "see" and "--zoom" not in args
+    path = Path(shots[-1]) if shots and (look or not plain_see) else None
+    if look and path is None:
+        shot = (load_state().get("shot") or {})
+        if shot.get("path") and time.time() - shot.get("at", 0) < 5:
+            path = Path(shot["path"])
+    if path and path.is_file() and path.resolve().parent == SHOTS.resolve():
+        out.append({"type": "image", "data": base64.b64encode(path.read_bytes()).decode(),
+                    "mimeType": "image/png" if path.suffix == ".png" else "image/jpeg"})
+    return out
+
+
+def cmd_mcp(_a) -> int:
+    """Serve the one `desk` tool to a driver over stdin and stdout (the Model Context Protocol)."""
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if "id" not in msg:
+            continue  # a notification
+        method, params = msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            result = {"protocolVersion": params.get("protocolVersion", "2024-11-05"), "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "desk", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [TOOL_SPEC]}
+        elif method == "tools/call" and params.get("name") == "desk":
+            arg = params.get("arguments") or {}
+            result = {"content": tool_call(str(arg.get("command", "")), bool(arg.get("look")))}
+        elif method == "ping":
+            result = {}
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}}), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+    return 0
 
 
 def cmd_doctor(_a) -> int:
@@ -2533,6 +2681,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("task")
     s.add_argument("--model", default=os.environ.get("DESK_DRIVER_MODEL", MODEL))
     s.add_argument("--max-turns", type=int, default=60)
+    s.add_argument("--tools", choices=["desk", "shell"], default=os.environ.get("DESK_DRIVER_TOOLS", "desk"),
+                   help="how the driver calls desk: as its own tool with screenshots returned inline (default), or through the shell")
     s.add_argument("--effort", default=os.environ.get("DESK_DRIVER_EFFORT", ""), help="driver effort: low, medium, high (default: the model's own)")
     s.add_argument("--timeout", type=int, default=420, help="seconds before the driver is stopped")
     s.add_argument("--no-instant", action="store_true", help="always use the driver, even for a one-step request")
@@ -2551,6 +2701,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_stop)
     sub.add_parser("resume", help="lift `desk stop`").set_defaults(fn=cmd_resume)
     sub.add_parser("hook", help="Claude Code PreToolUse hook (reads the event on stdin)").set_defaults(fn=cmd_hook)
+    sub.add_parser("mcp", help="serve the driver's one tool over stdin and stdout (started by `desk run`)").set_defaults(fn=cmd_mcp)
     sub.add_parser("doctor", help="check tools and permissions").set_defaults(fn=cmd_doctor)
     return p
 
